@@ -36,6 +36,8 @@ mod ai_head_tests;
 #[cfg(all(test, tests_sim_a_b))]
 mod dock_cycle_tests;
 #[cfg(all(test, tests_sim_a_b))]
+mod foot_mission_tests;
+#[cfg(all(test, tests_sim_a_b))]
 mod release_tests;
 #[cfg(all(test, tests_sim_a_b))]
 mod team_strike_tests;
@@ -195,12 +197,25 @@ pub(crate) fn restart_patrol_after_restore(entity: &mut GameEntity) {
 /// 29 for an aircraft: its type refuses to attack-move, so
 /// `Assign_Target_Command` answers Move.
 ///
-/// RESIDUAL: the Foot handlers of Capture
-/// and Sabotage (`0x004D4B20`), Eaten (`0x004D4CB0`) and Rescue
-/// (`0x004DDF90`) are not run: the timer stays due and nothing happens.
-/// Trigger: a map or trigger giving an aircraft one of those missions; no
-/// retail AI script does. Effect: the aircraft keeps flying to its
-/// destination and then hovers there.
+/// The Foot missions an aircraft shares with the ground classes run the same
+/// bodies the Unit and Infantry dispatch runs: Capture and Sabotage
+/// (`FootClass::Mission_Capture @ 0x004D4B20`, vt+0x214), Eaten
+/// (`0x004D4CB0`, vt+218) and Rescue (`0x004DDF90`, whose address
+/// AircraftClass keeps in its own Rescue slot, vt+0x258). Their timers are
+/// rearmed as gamemd's are, so an aircraft on one of them no longer hovers
+/// over its destination with the timer due.
+///
+/// The bodies keep their native class tests: the capturer's building
+/// destination and the Occupier exclusion belong to an infantryman, and the
+/// idle and scatter exits run the receiver's own `Enter_Idle_Mode` (vt+0x484,
+/// `AircraftClass::Enter_Idle_Mode @ 0x004176F0`) through
+/// [`crate::sim::world::enter_idle_mode`] and the aircraft arm of
+/// [`crate::sim::world::Simulation::scatter`].
+///
+/// RESIDUALS: [`crate::sim::mission::rescue`] records the two steps an
+/// aircraft on Rescue still lacks, the approach (`0x004DDFEB`, whose Foot
+/// body refuses an aircraft) and the House500200 home cell (only its
+/// Unit/Infantry arm is ported).
 pub(crate) fn dispatch_mission(
     sim: &mut Simulation,
     id: u64,
@@ -264,12 +279,20 @@ pub(crate) fn dispatch_mission(
         Some(MissionType::SpyplaneOverfly) => {
             spyplane_mission::overfly(sim, id, rules, &mut ctx.effects)
         }
-        Some(
-            MissionType::Capture
-            | MissionType::Sabotage
-            | MissionType::Eaten
-            | MissionType::Rescue,
-        ) => return None,
+        Some(MissionType::Capture | MissionType::Sabotage) => {
+            // `FootClass::Mission_Capture @ 0x004D4B20` (vt+0x214), which
+            // Infantry, Unit and Aircraft share.
+            crate::sim::mission::capture::mission_capture(sim, rules, registry, id, &mut ctx.effects)
+        }
+        Some(MissionType::Eaten) => {
+            // `FootClass::Mission_Eaten @ 0x004D4CB0` (vt+218).
+            crate::sim::mission::eaten::mission_eaten(sim, rules, registry, id, &mut ctx.effects)
+        }
+        Some(MissionType::Rescue) => {
+            // `FootClass::Mission_Rescue @ 0x004DDF90`; AircraftClass keeps
+            // that address in its own Rescue slot (vt+0x258).
+            crate::sim::mission::rescue::mission_rescue(sim, rules, registry, id, &mut ctx.effects)
+        }
         _ => MISSION_STUB_FRAMES,
     };
     if let Some(entity) = sim.substrate.entities.get_mut(id) {
