@@ -1822,6 +1822,19 @@ impl HouseState {
         self.left_game = true;
     }
 
+    /// `HouseClass+0x1EC` and `+0x1ED`: the House stops being human-
+    /// controlled and player-controlled.
+    ///
+    /// The network EXIT takeover (`Execute_DoList 0x0064C9F4`) clears the
+    /// human byte for the departing player's House, and
+    /// `HouseClass::ComputerTakeover @ 0x0050A5F4` clears both for the
+    /// House it takes over. The computers then treat the House as one of
+    /// their own.
+    pub(crate) fn take_over_by_computer(&mut self) {
+        self.is_human = false;
+        self.player_control = false;
+    }
+
     pub(crate) fn validate_scenario_name(&self) -> Result<(), &'static str> {
         if self.native_scenario_name.as_ref().is_some_and(|name| {
             name.contains('\0')

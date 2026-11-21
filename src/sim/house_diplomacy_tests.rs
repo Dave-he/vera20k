@@ -791,3 +791,67 @@ fn squad_alliances_ally_each_clan_list_and_fix_the_alliances() {
     sim.apply_squad_alliances(&rules, None);
     assert!(!sim.session.fixed_alliance());
 }
+
+/// The network EXIT takeover (`Execute_DoList 0x0064C9F0..0x0064CA0D`): a
+/// departing player's House stops being human-controlled (`0x0064C9F4`) and
+/// Computer_Paranoid (`0x0064CA0D`) re-bands the computers. They take the
+/// taken-over House for one of their own and turn on the human left in the
+/// match.
+#[test]
+fn a_network_exit_takes_the_departing_house_over_and_re_bands_the_computers() {
+    let rules = rules();
+    let (mut sim, ids) = sim_with(
+        &rules,
+        &[
+            ("Player", "Americans", true),
+            ("Leaver", "Russians", true),
+            ("Computer1", "Russians", false),
+            ("Computer2", "Russians", false),
+        ],
+    );
+    sim.session.set_current_house_for_test(Some(ids[0]));
+
+    assert!(sim.apply_command(
+        "Leaver",
+        &crate::sim::command::Command::ExitMatch,
+        Some(&rules)
+    ));
+
+    // The departing House is the computers' own now.
+    assert!(!sim.houses[&ids[1]].is_human());
+    assert_eq!(allies(&sim, "Computer1"), set(&["Computer2", "Leaver"]));
+    assert_eq!(allies(&sim, "Computer2"), set(&["Computer1", "Leaver"]));
+    assert_eq!(allies(&sim, "Leaver"), set(&["Computer1", "Computer2"]));
+    // The human left in the match is what they turn on.
+    assert!(allies(&sim, "Player").is_empty());
+    for computer in [&ids[1], &ids[2], &ids[3]] {
+        assert_eq!(sim.houses[computer].enemy_house(), Some(ids[0]));
+    }
+}
+
+/// The local House's own EXIT takes the `0x0064C8E4` branch: that player
+/// quits, and no takeover re-bands the computers behind the match.
+#[test]
+fn a_local_exit_leaves_the_alliances_alone() {
+    let rules = rules();
+    let (mut sim, ids) = sim_with(
+        &rules,
+        &[
+            ("Player", "Americans", true),
+            ("Leaver", "Russians", true),
+            ("Computer1", "Russians", false),
+            ("Computer2", "Russians", false),
+        ],
+    );
+    sim.session.set_current_house_for_test(Some(ids[0]));
+
+    assert!(sim.apply_command(
+        "Player",
+        &crate::sim::command::Command::ExitMatch,
+        Some(&rules)
+    ));
+
+    assert!(sim.quit_requested());
+    assert!(sim.houses[&ids[0]].is_human());
+    assert!(sim.house_alliances.as_map().is_empty());
+}

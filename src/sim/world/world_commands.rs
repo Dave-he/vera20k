@@ -1141,6 +1141,12 @@ impl Simulation {
                     if house_left && self.session.wol_tournament_game() {
                         self.flag_house_to_die(owner);
                     }
+                    // 0x0064C9F0..0x0064CA0D: the departing House is taken
+                    // over by the computer and Computer_Paranoid re-bands the
+                    // computers against the humans left in the match.
+                    if house_left {
+                        self.computer_takeover_on_exit(owner, rules, overlay_registry, frame_effects);
+                    }
                     self.departed_senders.extend(sender);
                 }
                 true

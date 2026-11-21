@@ -45,9 +45,12 @@
 //! - The radar redraw (`0x004F42F0`) is presentation; the app re-reads the
 //!   graph and fog each frame.
 //! - IsParanoid (`+0x24A`, `0x005016D5`) has no reader and is not stored.
-//! - Native player takeover on network EXIT also calls Computer_Paranoid
-//!   (`0x0064CA0D`, `0x0050A7B4`). The current EXIT route has no such call.
-//!   On a takeover, the remaining computer alliances can therefore differ.
+//! - Native's LAN path runs Computer_Paranoid twice on a network EXIT
+//!   (`0x0050A7B4` inside `HouseClass::ComputerTakeover`, then
+//!   `0x0064CA0D`); VERA runs the call once, so its computers anger the
+//!   humans once where native's anger them twice. Native's takeover also
+//!   stamps the House's CurrentIQ (`0x0064CA07`) and renames it
+//!   "Computer" (`0x0064CA3A`); VERA leaves both.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -496,6 +499,44 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// The network EXIT takeover (`Execute_DoList 0x0064C9F0..0x0064CA0D`):
+    /// the departing player's House stops being human-controlled
+    /// (`0x0064C9F4`) and Computer_Paranoid (`0x0064CA0D`) re-bands the
+    /// computers, which ally the taken-over House and turn on the humans
+    /// left in the match.
+    ///
+    /// Only a remote sender reaches it: the local House's own EXIT takes
+    /// the `0x0064C8E4` branch, and the campaign's quit has no remote
+    /// sender. The `0x0064C9C3` gate (a live connection) needs no test
+    /// here, since a remote EXIT is a connection of its own.
+    ///
+    /// RESIDUAL: native's LAN path also runs Computer_Paranoid inside
+    /// `HouseClass::ComputerTakeover @ 0x0050A7B4`, so its computers anger
+    /// the humans twice; VERA runs the call once. Native's takeover also
+    /// stamps the House's CurrentIQ (`0x0064CA07`) and renames it
+    /// "Computer" (`0x0064CA3A`); VERA leaves both.
+    pub(crate) fn computer_takeover_on_exit(
+        &mut self,
+        owner: InternedId,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        // 0x0064C4FB..0x0064C50D: only a House a human owns, or one a
+        // player controls, reaches the EXIT block at all.
+        let Some(house) = self.houses.get(&owner) else {
+            return;
+        };
+        if !house.is_controlled_by_human(self.session.rule_policy()) {
+            return;
+        }
+        self.houses
+            .get_mut(&owner)
+            .expect("checked House")
+            .take_over_by_computer();
+        self.computer_paranoid(rules, registry, effects);
     }
 
     /// `Apply_Squad_Alliances @ 0x0069B170`, which Read_Scenario calls after
