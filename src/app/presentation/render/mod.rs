@@ -310,6 +310,38 @@ fn render_phases_wanted(state: &AppState) -> bool {
     state.renderer.performance_overlay.is_visible()
 }
 
+/// The palette the tactical frame's brackets and bolts read, or `None` when
+/// the frame has none to draw with.
+///
+/// PALETTE.PAL is outside data: a missing or unusable file leaves the frame
+/// without a palette, and the frame draws no brackets and no bolts rather
+/// than stopping. The refusal is stated once by the palette's owner.
+fn tactical_surface_palette<'a>(
+    surface: &'a crate::app::presentation::state::SurfacePalette,
+    assets: Option<&crate::assets::asset_manager::AssetManager>,
+    needed: bool,
+) -> Option<&'a crate::assets::pal_file::Palette> {
+    if !needed {
+        return None;
+    }
+    surface.get(assets)
+}
+
+/// The colours the selected building's bracket uses: palette entries 15 and
+/// 12, converted the way the frame draws them. `None` draws no bracket.
+fn bracket_colours(palette: Option<&crate::assets::pal_file::Palette>) -> Option<[u16; 2]> {
+    palette.map(|palette| {
+        [15_u8, 12].map(|index| {
+            let color = palette.color(index);
+            crate::render::palette_light::PaletteLight::plain(53, 1000).rgb565(
+                [color.r, color.g, color.b],
+                index,
+                127,
+            )
+        })
+    })
+}
+
 /// Render one in-game frame: terrain, units, overlays, UI, sidebar.
 ///
 /// Orchestrates the 7-phase pipeline described in the module doc.
@@ -419,31 +451,19 @@ pub(crate) fn render_game(
     });
     // FileSystem52BE61..52BFCE's PALETTE.PAL plain N53 Convert is shared
     // by Bolt and the selected Building's15/12 bracket colors.
-    let surface_palette = (selected_building
-        || !state
-            .match_state
-            .match_presentation
-            .electric_bolts
-            .is_empty())
-    .then(|| {
-        state
-            .match_state
-            .match_presentation
-            .surface_palette(state.process_assets.manager())
-            .expect("ready tactical assets include PALETTE.PAL")
-    });
+    let surface_palette = tactical_surface_palette(
+        &state.match_state.match_presentation.surface_palette,
+        state.process_assets.manager(),
+        selected_building
+            || !state
+                .match_state
+                .match_presentation
+                .electric_bolts
+                .is_empty(),
+    );
     let bolt_palette =
         surface_palette.map(crate::render::electric_bolt::ElectricBoltPalette::from_palette);
-    let bracket_palette = surface_palette.map(|palette| {
-        [15_u8, 12].map(|index| {
-            let color = palette.color(index);
-            crate::render::palette_light::PaletteLight::plain(53, 1000).rgb565(
-                [color.r, color.g, color.b],
-                index,
-                127,
-            )
-        })
-    });
+    let bracket_palette = bracket_colours(surface_palette);
     let mut world =
         build_instances::build_world_instances(state, vsw, vsh, bracket_palette, &cursor_targets);
     // The skip table the bodies just built name, before any of this picture's
@@ -1323,4 +1343,57 @@ fn upload_to_gpu(
 #[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     include!("../render_tests.rs");
+}
+
+/// The tactical frame's palette, when the file behind it is not usable.
+///
+/// The asset manager prefers a loose file over the archived copy, so a
+/// truncated PALETTE.PAL shadows a good one: the frame has no palette, and
+/// must draw no brackets and no bolts rather than stop.
+#[cfg(all(test, tests_app_presentation_render))]
+mod palette_tests {
+    use super::{bracket_colours, tactical_surface_palette};
+    use crate::app::presentation::state::SurfacePalette;
+
+    /// A loose install folder with `palette.pal` in it, or without.
+    fn install(palette: Option<&[u8]>) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "vera-tactical-palette-{}-{:?}",
+            std::process::id(),
+            palette.map(|bytes| bytes.len())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        if let Some(bytes) = palette {
+            std::fs::write(root.join("palette.pal"), bytes).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_frame_without_a_palette_draws_no_bracket_colours() {
+        let root = install(None);
+        let assets = crate::assets::asset_manager::AssetManager::from_loose_root_for_test(&root);
+        let surface = SurfacePalette::default();
+        // A selected building asks for the bracket colours; there are none.
+        let palette = tactical_surface_palette(&surface, Some(&assets), true);
+        assert!(palette.is_none());
+        assert!(bracket_colours(palette).is_none());
+        // A frame that needs no palette does not ask for one.
+        assert!(tactical_surface_palette(&surface, Some(&assets), false).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_truncated_palette_leaves_the_frame_without_brackets() {
+        // A loose PALETTE.PAL shadows the archived copy, and the truncated
+        // one cannot be read as a palette.
+        let root = install(Some(b"truncated"));
+        let assets = crate::assets::asset_manager::AssetManager::from_loose_root_for_test(&root);
+        let surface = SurfacePalette::default();
+        let palette = tactical_surface_palette(&surface, Some(&assets), true);
+        assert!(palette.is_none());
+        assert!(bracket_colours(palette).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
