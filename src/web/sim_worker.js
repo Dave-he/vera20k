@@ -11,14 +11,16 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
   self.addEventListener('message', async function start({ data }) {
     if (data?.type !== START) return;
     self.removeEventListener('message', start);
-    const engine = await import(data.engine);
-    const exports = await engine.default({ module_or_path: data.module, memory: data.memory, thread_stack_size: data.stackSize });
-    postMessage({ type: `${START}-ready` });
+    let exports;
     try {
+      const engine = await import(data.engine);
+      exports = await engine.default({ module_or_path: data.module, memory: data.memory, thread_stack_size: data.stackSize });
+      postMessage({ type: `${START}-ready` });
       engine.wbg_vera20k_simulation_worker(data.work);
     } catch (error) {
-      // A trap the panic hook never saw, such as an allocation failure: the
-      // main thread would otherwise wait for this worker's tick forever.
+      // A worker that cannot start, and a trap the panic hook never saw,
+      // such as an allocation failure: the main thread would otherwise wait
+      // for this worker's tick forever.
       postMessage({ type: `${START}-failed`, error: String(error) });
       return;
     }
@@ -31,18 +33,25 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
 // Kept so that no browser collects a worker only the shared memory roots.
 let simulationWorker;
 
+// Start the simulation worker. `failed` is called for every way it can
+// stop: the script cannot be fetched, the worker cannot start, the engine
+// cannot be imported, or it traps. The main thread tells the player.
 export function startSimulationWorker(module, memory, engine, work, stackSize, failed) {
+  const report = (error) => failed(typeof error === 'string' ? error : String(error));
   fetch(import.meta.url).then((response) => response.blob()).then((script) => {
     const url = URL.createObjectURL(script);
     simulationWorker = new Worker(url, { type: 'module', name: 'simulation' });
     simulationWorker.addEventListener('message', ({ data }) => {
       if (data?.type === `${START}-ready`) URL.revokeObjectURL(url);
-      if (data?.type === `${START}-failed`) failed(data.error);
+      if (data?.type === `${START}-failed`) {
+        URL.revokeObjectURL(url);
+        report(data.error);
+      }
     });
     simulationWorker.addEventListener('error', (event) => {
       URL.revokeObjectURL(url);
-      console.error(`Simulation worker: ${event.message || 'failed to start'}`);
+      report(event.message || 'the simulation worker failed to start');
     });
     simulationWorker.postMessage({ type: START, module, memory, engine, work, stackSize });
-  }).catch((error) => console.error(`Simulation worker: ${error}`));
+  }).catch((error) => report(error));
 }
