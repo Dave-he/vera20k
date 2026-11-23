@@ -33,12 +33,6 @@ pub fn decode_rle_frame(data: &[u8], width: usize, height: usize) -> Result<Vec<
     let pixel_count = width
         .checked_mul(height)
         .ok_or_else(|| parse_error("RLE frame dimensions overflow addressable memory"))?;
-    if pixel_count > MAX_DECODED_FRAME_PIXELS {
-        return Err(parse_error(format!(
-            "RLE frame rectangle {width}x{height} is {pixel_count} pixels, past the \
-             {MAX_DECODED_FRAME_PIXELS}-pixel frame budget"
-        )));
-    }
     // Every produced pixel costs input: a nonzero literal one byte, a zero run
     // two bytes for up to 255 pixels. A frame claiming more pixels than
     // `255 * data.len()/2` has no payload behind its header: reject before the
@@ -48,6 +42,14 @@ pub fn decode_rle_frame(data: &[u8], width: usize, height: usize) -> Result<Vec<
         return Err(parse_error(format!(
             "RLE frame needs {pixel_count} pixels but {} frame bytes cannot produce past {max_pixels}",
             data.len()
+        )));
+    }
+    // The frame may still be larger than any frame should be, however many
+    // bytes it brought with it.
+    if pixel_count > MAX_DECODED_FRAME_PIXELS {
+        return Err(parse_error(format!(
+            "RLE frame rectangle {width}x{height} is {pixel_count} pixels, past the \
+             {MAX_DECODED_FRAME_PIXELS}-pixel frame budget"
         )));
     }
     let mut pixels = Vec::new();
