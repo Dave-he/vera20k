@@ -31,6 +31,11 @@ function fixture() {
     let source = readFileSync(path.join(__dirname, '../host.js'), 'utf8').replace(/\r\n/g, '\n').replace(/^import .*\n/gm, '');
     source = source.slice(0, source.indexOf('try {\n    await init();'));
     vm.runInContext(source + '\nglobalThis.api = {finishExit, show, persist, recordReplay, startReplayCapture, drainReplays() {return replayQueue;}, setDatabase(db) {database = db;}, setReplayDatabase(db) {replayDb = db;}};', context);
+=======
+    element('#stopped').hidden = true;
+    element('#worker-notice').hidden = true;
+    vm.runInContext(source + '\nglobalThis.api = {finishExit, show, onLifecycle, persist, recordReplay, startReplayCapture, drainReplays() {return replayQueue;}, setDatabase(db) {database = db;}, setReplayDatabase(db) {replayDb = db;}, setStarted() {started = true;}};', context);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/theirs
     context.api.setDatabase({transaction() {
         const tx = {objectStore: () => ({put() {}})};
         transactions.push(tx);
@@ -60,7 +65,12 @@ function fixture() {
     }});
     return {api: context.api, get callback() {return callback;}, hud: element('#hud'), canvas: element('#game'), transactions,
         replayTransactions, savedReplays, blobs, download: element('#download-replay'),
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/ours
         replayPanel: element('#local-replays'), get closes() {return closes;}};
+=======
+        replayPanel: element('#local-replays'), stopped: element('#stopped'), stoppedText: element('#stopped-text'),
+        workerNotice: element('#worker-notice'), get closes() {return closes;}};
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/theirs
 }
 
 test('quit drains pending saves before attempting close, exactly once', async () => {
@@ -99,6 +109,40 @@ test('failed persistence keeps the tab open and warns about unsaved changes', as
     assert.match(f.hud.textContent, /may lose changes/);
 });
 
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/ours
+=======
+test('a stopped engine hides the frozen canvas and asks for a reload', () => {
+    const f = fixture();
+    f.api.onLifecycle({type: 'engine-error', error: 'The simulation worker stopped'});
+    assert.equal(f.canvas.hidden, true);
+    assert.equal(f.stopped.hidden, false);
+    assert.match(f.stoppedText.textContent, /Reload the page/);
+});
+
+test('a worker failure keeps its cause after the terminal engine event', () => {
+    const f = fixture();
+    f.api.onLifecycle({type: 'worker-stopped', fatal: true, message: 'The simulation stopped on a worker'});
+    f.api.onLifecycle({type: 'engine-error', error: 'generic engine failure'});
+    assert.equal(f.canvas.hidden, true);
+    assert.equal(f.stopped.hidden, false);
+    assert.match(f.stoppedText.textContent, /simulation worker stopped during a tick.*Reload the page/);
+});
+
+test('an idle worker failure keeps its notice through later status updates', async () => {
+    const f = fixture();
+    f.api.setStarted();
+    f.api.onLifecycle({type: 'worker-stopped', fatal: false, message: 'The simulation worker stopped.'});
+    f.api.show('A new match started');
+    assert.equal(f.canvas.hidden, false);
+    assert.equal(f.stopped.hidden, true);
+    assert.equal(f.workerNotice.hidden, false);
+    assert.match(f.workerNotice.textContent, /simulation worker stopped.*Reload the page/);
+    assert.equal(f.hud.textContent, 'A new match started');
+    await f.api.finishExit();
+    assert.equal(f.workerNotice.hidden, true);
+});
+
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/theirs
 test('latest replay replaces the prior same-name segment and copies its bytes', async () => {
     const f = fixture();
     for (let n = 0; n < 2; ++n) {
@@ -153,3 +197,37 @@ test('blocked IndexedDB still registers capture for manual download', async () =
     assert.equal(f.download.download, 'replay_tick5_123.json');
     assert.deepEqual(new Uint8Array(await f.blobs.at(-1).arrayBuffer()), new Uint8Array([42]));
 });
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/ours
+=======
+
+test('a stopped engine hides the frozen canvas and asks for a reload', () => {
+    const f = fixture();
+    f.api.onLifecycle({type: 'engine-error', error: 'The simulation worker stopped'});
+    assert.equal(f.canvas.hidden, true);
+    assert.equal(f.stopped.hidden, false);
+    assert.match(f.stoppedText.textContent, /Reload the page/);
+});
+
+test('a worker failure keeps its cause after the terminal engine event', () => {
+    const f = fixture();
+    f.api.onLifecycle({type: 'worker-stopped', fatal: true, message: 'The simulation stopped on a worker'});
+    f.api.onLifecycle({type: 'engine-error', error: 'generic engine failure'});
+    assert.equal(f.canvas.hidden, true);
+    assert.equal(f.stopped.hidden, false);
+    assert.match(f.stoppedText.textContent, /simulation worker stopped during a tick.*Reload the page/);
+});
+
+test('an idle worker failure keeps its notice through later status updates', async () => {
+    const f = fixture();
+    f.api.setStarted();
+    f.api.onLifecycle({type: 'worker-stopped', fatal: false, message: 'The simulation worker stopped.'});
+    f.api.show('A new match started');
+    assert.equal(f.canvas.hidden, false);
+    assert.equal(f.stopped.hidden, true);
+    assert.equal(f.workerNotice.hidden, false);
+    assert.match(f.workerNotice.textContent, /simulation worker stopped.*Reload the page/);
+    assert.equal(f.hud.textContent, 'A new match started');
+    await f.api.finishExit();
+    assert.equal(f.workerNotice.hidden, true);
+});
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpeldqt__5/theirs
