@@ -134,6 +134,9 @@ fn retail_rushhr_roof_below_viewport_keeps_its_visible_body() {
                 &scene.runtime,
                 &Default::default(),
                 false,
+=======
+                None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpfr4c_xiv/theirs
             ),
             atlas: Some(&atlas),
             overlay_atlas: None,

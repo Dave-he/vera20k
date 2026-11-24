@@ -496,6 +496,9 @@ fn render_original_body_pixels(
                 &runtime,
                 &Default::default(),
                 false,
+=======
+                None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp1eo858_s/theirs
             );
             let gi_record = presented.object(1).unwrap();
             let before = sim.state_hash();

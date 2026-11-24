@@ -138,6 +138,9 @@ fn emit(
         &scene.runtime,
         &Default::default(),
         false,
+=======
+        None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp__0hbv20/theirs
     );
     let record = frame.object(plant).unwrap();
     let order = NativeDisplayOrder::from_world(&sim, None);
