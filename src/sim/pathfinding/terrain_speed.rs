@@ -219,13 +219,14 @@ fn combine_speed_stages(
 fn ground_height_at_world(world: (i32, i32), cells: &NativeCellQuery<'_>) -> i32 {
     ground_pose::query_ground_height(
         cells,
+/// heights. A slope byte past the native 21-record table reads as flat ground
+/// at the cell's level.
         crate::sim::components::DriveCoord {
             x: world.0,
             y: world.1,
             z: 0,
         },
     )
-    .unwrap_or(0)
 }
 
 /// The track surface is the whole-level high deck. An ordinary deck has the
