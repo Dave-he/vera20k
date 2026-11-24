@@ -33,7 +33,7 @@ fn enemy_sensed_prefilter(entity: &crate::sim::game_entity::GameEntity) -> bool 
     } else if entity.category() == EntityCategory::Aircraft {
         entity.ammo().is_none_or(|ammo| (ammo.current() as i8) < 0)
     } else {
-        entity.active_tube().is_none()
+        entity.low_bridge_tube_state.is_none()
     }
 }
 
@@ -1278,7 +1278,7 @@ impl RadarFacts {
         }
     }
 
-    fn location(&self) -> crate::sim::components::DriveCoord {
+    pub(crate) fn location(&self) -> crate::sim::components::DriveCoord {
         let [x, y, z] = self.location;
         crate::sim::components::DriveCoord { x, y, z }
     }

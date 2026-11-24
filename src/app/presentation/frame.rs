@@ -16,7 +16,16 @@
 //! object, the terrain, the rules, the local player's sight) is answered at
 //! capture by the same functions a draw used to call. Records hold only
 //! results that depend on the world, the committed binary frame and the
-//! local player, never on the camera, the cursor or render caches.
+//! local player, never on the cursor or render caches.
+//!
+//! The answers a draw reads on screen (an object's placement, the local
+//! player's sight of it, its status strip) are captured for the objects the
+//! view reaches and left out for the others, which the draw passes by: the
+//! radar reads every object, so every record keeps its radar facts. The
+//! view is the pass-by window around the camera, published each pass, so a
+//! frame answers for the view it stands for; a camera that leaves that
+//! scope drops the frame, and a lent tick, which cannot capture a new one,
+//! holds the camera inside the scope the frame was captured for.
 
 use crate::app::presentation::instances::TetherDraw;
 use crate::app::presentation::render_pose::RenderPose;
@@ -47,6 +56,9 @@ pub(crate) struct Capture<'a> {
     /// The current house's psychic detection sites
     /// (`Simulation::psychic_detection_sites`), when it has any.
     psychic: Option<(InternedId, Vec<(crate::sim::components::DriveCoord, i32)>)>,
+    /// The window the screen answers are captured for: an object the view
+    /// cannot reach is captured without them.
+    pub(crate) scope: Option<crate::app::presentation::instances::PassByWindow>,
 }
 
 impl Capture<'_> {
@@ -74,6 +86,11 @@ pub(crate) struct ObjectRecord {
     is_voxel: bool,
     on_bridge: bool,
     ion_blast_lift: i8,
+    /// Whether the frame captured the object's screen answers (its
+    /// placement, the local player's sight of it and its status strip): an
+    /// object the view could not reach is captured without them, and the
+    /// draw passes it by.
+    scoped: bool,
     pub(crate) position: crate::sim::components::Position,
     /// The barrel's facing and elevation are the pose's `turret` and
     /// `barrel`, read at the same frame.
@@ -81,13 +98,6 @@ pub(crate) struct ObjectRecord {
     pub(crate) body_frame_counter: crate::sim::animation::BodyFrameCounter,
     pub(crate) unit_firing_counter: crate::sim::animation::UnitFiringCounter,
     pub(crate) unit_death_counter: crate::sim::animation::UnitDeathCounter,
-    /// The Foot occupation enable (`+0x6B6`), which a still SHP Unit's body
-    /// image reads (`0x0073C6D5`).
-    pub(crate) foot_occupation_enabled: bool,
-    /// IsOnCarryall (`+0x424`): `UnitClass::DrawIt` draws a carried Unit's
-    /// body lower, and its SHP shadows higher, by
-    /// [`crate::app::presentation::instances::CARRIED_DROP_PIXELS`].
-    pub(crate) on_carryall: bool,
     pub(crate) turret_anim_frame: crate::sim::combat::gattling::TurretAnimCounter,
     pub(crate) health: crate::sim::combat::Health,
     pub(crate) veterancy: crate::sim::combat::veterancy::Veterancy,
@@ -95,7 +105,6 @@ pub(crate) struct ObjectRecord {
     pub(crate) deactivated: Deactivated,
     pub(crate) repairing: Repairing,
     pub(crate) lifecycle: crate::sim::world::ObjectLifecycle,
-    pub(crate) in_tube: bool,
     pub(crate) locomotor: Option<LocomotorView>,
     pub(crate) navigation: Navigation,
     pub(crate) last_fire_frame: crate::sim::combat::world_fire::LastFireFrame,
@@ -133,12 +142,6 @@ pub(crate) struct ObjectRecord {
     answers: Answers,
     /// [`RenderPose::read`] at the committed binary frame.
     pub(crate) pose: RenderPose,
-    /// PrimaryFacing (`+0x388`) at the committed binary frame as an SHP
-    /// Unit's body draw reads it: through `FacingClass::Current @ 0x004C93D0`
-    /// (called at `0x0073C636`), or under Ares through its own copy
-    /// (`UnitClass_DrawSHP_FacingsA`, Ares.dll `0x10048064..0x10048102`).
-    /// The pose's `body` is SecondaryFacing for a Fly locomotor.
-    pub(crate) shp_body_facing: u16,
     /// Its tether redraws (`instances::tether_redraw`).
     pub(crate) tether_draw: TetherDraw,
     /// What placing it reads of the world.
@@ -147,6 +150,7 @@ pub(crate) struct ObjectRecord {
     pub(crate) seen: Seen,
     /// What its status strip reads (`ui_overlays`).
     pub(crate) hud: crate::app::presentation::ui_overlays::HudFacts,
+
     /// What the scene's other drawers read of it (`frame_scene`).
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFacts,
 }
@@ -305,7 +309,7 @@ impl LocomotorView {
 }
 
 /// What placing an object reads of the world beside the object.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Place {
     /// `sim::movement::ground_pose::object_world_z_leptons` on the live map.
     pub(crate) world_z_leptons: i32,
@@ -332,8 +336,6 @@ pub(crate) struct Place {
     pub(crate) contact0: Option<Contact>,
     /// `presentation::lighting::body_extra_light`.
     pub(crate) extra_light: i32,
-    /// Infantry5192C9 reads the navigation cell for top lighting.
-    pub(crate) infantry_light_cell: Option<(u16, u16)>,
     /// Its action line's world endpoints
     /// (`target_lines::action_line_endpoints`).
     pub(crate) action_line: Option<crate::app::presentation::target_lines::SelectedActionLine>,
@@ -389,7 +391,6 @@ pub(crate) struct Contact {
 /// A Structure's `sim::building_art` answers for its own type.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StructureArt {
-    pub(crate) invisible_in_game: bool,
     /// `building_image` without and with a Buildup.
     pub(crate) image: [crate::sim::building_art::BuildingImage; 2],
     /// `current_body_frame` at its type's tech level.
@@ -413,7 +414,6 @@ impl StructureArt {
             .gate
             .then(|| art.map_or(9, |entry| entry.building_gate_stages));
         Some(Self {
-            invisible_in_game: object.invisible_in_game,
             image: [
                 building_art::building_image(entity, false),
                 building_art::building_image(entity, true),
@@ -485,15 +485,6 @@ impl Place {
             ),
             moving: crate::sim::movement::motion_query::is_moving(entity),
             center_xy: crate::sim::movement::ground_pose::object_center_xy(entity),
-            infantry_light_cell: (entity.category() == EntityCategory::Infantry)
-                .then(|| sim.foot_navigation_coordinate(entity.stable_id()).ok())
-                .flatten()
-                .map(|coord| {
-                    (
-                        crate::util::lepton::lepton_to_cell_packed(coord.x) as u16,
-                        crate::util::lepton::lepton_to_cell_packed(coord.y) as u16,
-                    )
-                }),
             world_z_leptons_off_map: crate::sim::movement::ground_pose::object_world_z_leptons(
                 entity, None,
             ),
@@ -543,10 +534,26 @@ impl Place {
                 }),
         }
     }
+
+    /// The facts the radar reads of every object, whether or not the view
+    /// reaches it: its centre (`object_center_xy`) and its height without
+    /// the map (`object_world_z_leptons(entity, None)`). The radar places
+    /// every object it tracks by them
+    /// (`render::radar::visibility`), so they are not screen facts and
+    /// stay in a record the view passed by.
+    fn radar_facts(entity: &GameEntity) -> Self {
+        Self {
+            center_xy: crate::sim::movement::ground_pose::object_center_xy(entity),
+            world_z_leptons_off_map: crate::sim::movement::ground_pose::object_world_z_leptons(
+                entity, None,
+            ),
+            ..Self::default()
+        }
+    }
 }
 
 /// What the local player sees of an object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Seen {
     /// `instances::observer_draw_context` for the local player.
     pub(crate) observer: ObserverDrawContext,
@@ -610,14 +617,33 @@ impl Seen {
 impl ObjectRecord {
     fn capture(entity: &GameEntity, at: &Capture<'_>) -> Self {
         let pose = RenderPose::read(entity, at.binary_frame);
-        let answers = Answers::of(entity);
         // `object_location` on the live map, which placing, the HUD and the
         // radar all read.
         let location =
             crate::sim::movement::ground_pose::object_location(entity, at.sim.resolved_terrain());
-        let place = Place::of(entity, &pose, location.z, at);
-        let seen = Seen::of(entity, at);
-        let hud = crate::app::presentation::ui_overlays::HudFacts::capture(entity, at, location);
+        // The screen answers are captured for the objects the view can
+        // reach; the others keep their state and their radar facts, and the
+        // draw passes them by.
+        let span = crate::app::presentation::display_members::ScreenSpan::of_parts(
+            &pose,
+            entity.category(),
+            &entity.position,
+        );
+        let scoped = at.scope.is_none_or(|scope| scope.reaches(span));
+        let answers = Answers::of(entity);
+        let (place, seen, hud) = if scoped {
+            (
+                Place::of(entity, &pose, location.z, at),
+                Seen::of(entity, at),
+                crate::app::presentation::ui_overlays::HudFacts::capture(entity, at, location),
+            )
+        } else {
+            (
+                Place::radar_facts(entity),
+                Seen::default(),
+                crate::app::presentation::ui_overlays::HudFacts::outside_view(entity, at, location),
+            )
+        };
         let scene =
             crate::app::presentation::frame_scene::SceneFacts::capture(entity, at, location);
         let tether_draw =
@@ -635,8 +661,6 @@ impl ObjectRecord {
             body_frame_counter: entity.body_frame_counter,
             unit_firing_counter: entity.unit_firing_counter,
             unit_death_counter: entity.unit_death_counter,
-            foot_occupation_enabled: entity.foot_occupation_enabled(),
-            on_carryall: entity.is_on_carryall(),
             turret_anim_frame: entity.turret_anim_frame,
             health: entity.health,
             veterancy: entity.veterancy,
@@ -650,7 +674,6 @@ impl ObjectRecord {
                 on: entity.building.repairing.is_on(),
             },
             lifecycle: entity.lifecycle,
-            in_tube: entity.low_bridge_tube_state.is_some(),
             locomotor: entity.locomotor.as_ref().map(|locomotor| {
                 LocomotorView::of(locomotor, || {
                     let type_name = at.sim.interner().resolve(entity.type_ref());
@@ -710,13 +733,9 @@ impl ObjectRecord {
             place,
             seen,
             hud,
+            scoped,
             scene,
             pose,
-            shp_body_facing: if at.rules().ares() {
-                entity.body_facing_current_ares(at.binary_frame)
-            } else {
-                entity.body_facing_current(at.binary_frame)
-            },
             tether_draw,
         }
     }
@@ -751,6 +770,13 @@ impl ObjectRecord {
 
     pub(crate) fn body_facing_current(&self, frame: u32) -> u16 {
         self.body_facing.current(frame)
+    }
+
+    /// Whether the frame captured this object's screen answers: an object
+    /// the view could not reach is captured without them, and the draw
+    /// passes it by.
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scoped
     }
 
     pub(crate) fn is_object_alive(&self) -> bool {
@@ -1217,7 +1243,7 @@ pub(crate) struct PresentationFrame {
     display_members:
         crate::util::sync::OnceLock<crate::app::presentation::display_members::DisplayMembers>,
     /// The Display order of the world this frame was captured from, built by
-    /// the first live-world read or before publishing a detached copy. The frame is
+    /// the first draw that asks ([`Self::display_order`]). The frame is
     /// dropped before that world can change, so every later draw of it reads
     /// the same order.
     display_order: crate::util::sync::OnceLock<
@@ -1237,6 +1263,9 @@ pub(crate) struct PresentationFrame {
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
     /// Whether the current house has psychic detection sites.
     pub(crate) psychic_detection: bool,
+    /// The window the screen answers were captured for, and the camera it
+    /// was published with: this frame's scope.
+    scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
 }
 
 /// The resources a frame was captured under; none for a default frame.
@@ -1264,6 +1293,7 @@ impl PresentationFrame {
         runtime: &SimRuntime,
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
         status_rows: bool,
+        scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
     ) -> Self {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
@@ -1276,6 +1306,7 @@ impl PresentationFrame {
             observer_id,
             sidebar_types,
             status_rows,
+            scope: scope.map(|(window, _camera)| window),
             cells: sim
                 .resolved_terrain()
                 .map(crate::map::resolved_terrain::NativeCellQuery::isolated),
@@ -1342,7 +1373,23 @@ impl PresentationFrame {
             parachute_animations,
             scene,
             psychic_detection,
+            scope,
         }
+    }
+
+    /// The camera positions this frame's scope still covers: the camera it
+    /// was captured for, by the margin its window admits with. `None` for a
+    /// frame without a scope, which covers every view.
+    pub(crate) fn camera_range(&self) -> Option<([f32; 2], [f32; 2])> {
+        self.scope
+            .map(|(window, camera)| window.camera_range(camera))
+    }
+
+    /// Whether `camera` is still inside this frame's scope.
+    pub(crate) fn covers_camera(&self, camera: [f32; 2]) -> bool {
+        self.camera_range().is_none_or(|(min, max)| {
+            camera[0] >= min[0] && camera[0] <= max[0] && camera[1] >= min[1] && camera[1] <= max[1]
+        })
     }
 
     pub(crate) fn object(&self, id: u64) -> Option<&ObjectRecord> {
@@ -1458,12 +1505,32 @@ impl PresentationFrame {
         Self::of_test_with_status_rows(sim, rules, false)
     }
 
+    /// [`Self::of_test_with_status_rows`], capturing the screen answers for
+    /// the objects the view `scope` reaches.
+    pub(crate) fn of_test_with_scope(
+        sim: &Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
+    ) -> Self {
+        Self::of_test_captured(sim, rules, false, scope)
+    }
+
     /// [`Self::of_test`], capturing VERA's Convenience Help rows when
     /// `status_rows`.
     pub(crate) fn of_test_with_status_rows(
         sim: &Simulation,
         rules: &crate::rules::ruleset::RuleSet,
         status_rows: bool,
+    ) -> Self {
+        Self::of_test_captured(sim, rules, status_rows, None)
+    }
+
+    /// [`Self::of_test_with_status_rows`], capturing for the view `scope`.
+    fn of_test_captured(
+        sim: &Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        status_rows: bool,
+        scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
     ) -> Self {
         let mut simulation = sim.clone();
         // A fixture may have interned its objects' names elsewhere: give the
@@ -1485,7 +1552,7 @@ impl PresentationFrame {
             simulation,
             resources: std::sync::Arc::new(crate::sim::runtime::SimResources::new(rules.clone())),
         };
-        Self::capture(&runtime, &types, status_rows)
+        Self::capture(&runtime, &types, status_rows, scope)
     }
 }
 
