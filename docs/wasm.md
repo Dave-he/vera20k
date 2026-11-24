@@ -93,13 +93,11 @@ The host restores and queues settings/save writes in IndexedDB for this origin.
 The page shows storage failures and pending writes. Engine writes complete in
 memory before the asynchronous storage transaction completes; wait for the
 saved status before closing. Clearing site data removes these copies. Persistence
-callbacks report only `/saves/`, which is what `restore_user_file` accepts. The
-supplied page also registers the separate `set_replay_callback((name, bytes) => ...)`
-and keeps only the latest closed diagnostic replay segment in a separate IndexedDB
-database on this origin. Download the latest from **Local diagnostic replays**;
-these files are never restored into the engine or uploaded. Normal exit waits
-for both queues. A custom host that does not register a replay callback discards
-these segments. Imported retail resources are not persisted; they are read again on every visit. Where the
+callbacks report only `/saves/`, which is what `restore_user_file` accepts. A host
+that wants replays registers `set_replay_callback((name, bytes) => ...)` before
+starting; it receives each segment a match or in-scenario load closes, and the
+engine keeps no copy. Without that callback, as on the supplied page, replays are
+discarded. Imported retail resources are not persisted; they are read again on every visit. Where the
 browser has the File System Access API (Chrome, Edge), the launcher keeps a read
 handle to the chosen folder in a separate `vera20k-wasm-launcher` database and
 offers one-click Continue on the next visit; other browsers ask for the folder again.
@@ -142,7 +140,13 @@ spin while the pool works, running no engine code meanwhile. Results do not
 depend on the pool size or on where a tick ran. A panic or trap on the simulation
 worker, or a panic on a pool worker during its tick, is reported as
 `engine-error` at the next frame; one on a pool worker during a main-thread tick
-leaves the main thread spinning, so the tab freezes instead.
+leaves the main thread spinning, so the tab freezes instead. A simulation
+worker that cannot start at all (its script cannot be fetched, the worker
+cannot start, or the engine cannot be imported) is reported to the player as
+well: with no tick on the worker the game goes on on the main thread, and with
+a tick on it the world is lost and the game ends there. The player's message
+says what happened and what to do; the worker's own report, with its internal
+detail, stays in the log.
 
 ## Compatibility boundary
 
@@ -227,6 +231,10 @@ set_lifecycle_callback(event => {
         showExitPage(event.reason, event.error);
     } else if (event.type === 'engine-error') {
         showFatalError(event.error);
+    } else if (event.type === 'worker-stopped') {
+        // The simulation worker stopped; the game goes on without it.
+        if (event.fatal) showFatalError(event.message);
+        else keepNoticeUp(event.message);
     }
 });
 ```
@@ -261,19 +269,24 @@ set_lifecycle_callback(event => {
 - `engine-error`: a best-effort panic notification with error text. It does
   not promise orderly teardown. Browser termination or a Wasm trap that never
   reaches the panic hook cannot guarantee a callback.
+- `worker-stopped`: the browser's simulation worker stopped. `message` holds
+  the engine's words; a page says it in the player's language. With
+  `fatal: false` the game goes on without the worker, on the main thread,
+  which is slower, and the page keeps the message up; the worker stays gone,
+  and no tick goes to it again. With `fatal: true` the world was lost with
+  the worker and the game ends there: the event comes before the
+  `engine-error` that follows it, so the page can name the cause.
 
 A `start_spawn` launch skips the result-screen Continue button and campaign
 continuation. It freezes its result, completes the existing network finish/leave
 cleanup, delivers `match-ended`, and immediately requests engine shutdown;
 `engine-exited` follows. The old `spawn:finished:<json>` status notification is
-retained once for existing result consumers. A launch refused for its `ExpectedRulesDigest` adds
-`"failure": "rules_mismatch"` and the game's `rules_parts` to that report
-([rules parts](spawn.md#rules-parts)).
+retained once for existing result consumers.
 
 Once `engine-exited` has returned, the same page may call `start_spawn` again:
 import the next launch's files with `import_spawn_file`, call `prepare_audio` and
 pass a new canvas. The imported retail files stay, so `import_file` is refused
-and changing the game folder needs a new page; `restore_user_file`, `version`, `probe` and
+and changing the game folder needs a new page; `restore_user_file`, `probe` and
 `generate_map` work between launches, and each launch rereads the settings. The output
 `AudioContext` also stays, so a later launch needs no new user gesture. A launch's
 files under `/spawn` are removed when it exits. `can_start_spawn()` says whether
@@ -318,3 +331,8 @@ visible if storage failed. A hosting website may instead return to its own
 lobby once storage completes. Reloading discards imported retail bytes. Browser audio
 pumping pauses on engine exit; stopping winit alone would leave WebAudio alive.
 Desktop startup, scores, process exit codes and result-file writes are unchanged.
+
+An `engine-error` leaves the engine dead: the supplied host hides the frozen
+canvas, says what happened and offers the reload that starts a new instance.
+A `worker-stopped` leaves the game running: the supplied host keeps a notice
+up while the game ticks on the main thread.
