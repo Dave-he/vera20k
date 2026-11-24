@@ -326,6 +326,11 @@ pub enum AnimSpawnError {
     DuplicateId(AnimId),
     #[error("bouncing animation [{0}] launched outside the verified x87 domain: {1}")]
     LaunchOutOfDomain(String, NativeX87Error),
+    /// Mark the fixture's anim as a presentation anim
+    /// ([`AnimConstructorInput::Presentation`]): a local anim that rides its
+    /// owner outside the Anim array.
+    pub(crate) fn mark_presentation_for_test(&mut self) {
+        self.presentation = Some(None);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
