@@ -3,10 +3,10 @@
 
 use super::{
     CANT_CONNECT_TEXT, LOBBY_LOST_TEXT, LiveService, WolLoginAccepted, WolServiceEvent,
-    apply_event, cancel_pending, end_room, fail_start, forget_deleted_account, forget_sign_in,
-    http, lobby_says_outdated, maps, notice, options, remember_online_name, remember_sign_in,
-    restore_accepted_options, service_event, settings_dir, spawned_visit_mut, update_required_text,
-    wire,
+    apply_event, cancel_pending, end_room, events::RoomNotAdmitted, fail_start,
+    forget_deleted_account, forget_sign_in, http, lobby_says_outdated, maps, notice, options,
+    remember_online_name, remember_sign_in, restore_accepted_options, service_event, settings_dir,
+    spawned_visit_mut, update_required_text, wire,
 };
 use crate::app::AppState;
 use crate::app::shell_network_setup::NetworkSetupEvent;
@@ -85,6 +85,7 @@ pub(super) fn apply_response(
                 remember_online_name(state, &nickname);
             }
             service.player_id = player_id;
+            service.campaign_rooms = campaign_rooms;
             state.frontend.wol_account.nickname = nickname;
             state.frontend.wol_account.password.clear();
             // The operator's welcome is the only one: the game has none of its own.
@@ -93,11 +94,7 @@ pub(super) fn apply_response(
                 .unwrap_or_default();
             service_event(
                 state,
-                WolServiceEvent::Login(Ok(WolLoginAccepted {
-                    motd,
-                    lobby_visits,
-                    campaign_rooms,
-                })),
+                WolServiceEvent::Login(Ok(WolLoginAccepted { motd, lobby_visits })),
             );
         }
         http::Response::LoginFailed { attempt, code } if attempt == service.auth_attempt => {
@@ -218,7 +215,17 @@ pub(super) fn apply_response(
                     "Online lobby update rejected: kind={}: {error:#}",
                     event.kind
                 );
-                notice(state, &tr("VERA:InvalidLobbyUpdate"));
+                // A room this game cannot admit is its own case: the room's
+                // settings did not apply, and the player has to leave it or
+                // ask the host for another.
+                notice(
+                    state,
+                    &tr(if error.is::<RoomNotAdmitted>() {
+                        "VERA:RoomNotAdmitted"
+                    } else {
+                        "VERA:InvalidLobbyUpdate"
+                    }),
+                );
             }
         }
         http::Response::CommandCompleted { id, operation } => match operation {
@@ -277,9 +284,7 @@ pub(super) fn apply_response(
                     && service.is_room_publication(id)
                     && state.match_state.session.campaign_room().is_some() =>
             {
-                if let Some(visit) = state.frontend.wol.as_mut() {
-                    visit.lobby_campaign_rooms = false;
-                }
+                service.campaign_rooms = false;
                 notice(state, &tr("VERA:CampaignRoomOnlineUnsupported"));
             }
             "options" if failure == http::CommandFailure::InvalidOptions => {
