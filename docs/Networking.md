@@ -774,6 +774,15 @@ older game keeps its rule that someone plays, and a rollback does again.
 
 A VERA room whose host leaves stays open when every game left in it said at sign-in that
 it can take over (`Vera-Host-Handover: 1`, sent by every game built with this): the
+A guest's own pick travels as the `R` words the shell wrote, and the host reads them
+with the same owner the room's publication uses (`app::lan_service::picks`): a side
+(-3 while the seat watches, -2 for Random, else the country index up to 65535), a
+colour (-2 for Random, else the index up to 255), a start (-2 or -1 for Auto, else a
+waypoint below the shell's own 120 rows) and a team (-2 or -1 for no team, else the
+team index up to 255). A value outside its domain is refused rather than trimmed, so
+the row the host stores is the row the room re-applies. A guest of another build never
+reaches this path: it is refused at the build check. Online, a pick travels as the
+lobby's typed room data, not as these words, so the online wire is unchanged.
 lobby makes the player who has been in it longest its host and sends `host_changed`
 before the old host's `member_left` (docs/lobby-protocol.md "Host handover"). The new
 host's game opens the room again from its own room settings, as Create Game does, and
@@ -844,6 +853,15 @@ LAN in the host's options and online as `random_map` ([lobby protocol](lobby-pro
 The generated rules digest covers VERA's town catalogue and `[Extras]`, which each game
 resolves from its own files, so players whose games would build different towns are
 refused at Start as on any rules difference. In a game read the Ares way (Ares.dll
+A guest's own pick travels as the `R` words the shell wrote, and the host reads them
+with the same owner the room's publication uses (`app::lan_service::picks`): a side
+(-3 while the seat watches, -2 for Random, else the country index up to 65535), a
+colour (-2 for Random, else the index up to 255), a start (-2 or -1 for Auto, else a
+waypoint below the shell's own 120 rows) and a team (-2 or -1 for no team, else the
+team index up to 255). A value outside its domain is refused rather than trimmed, so
+the row the host stores is the row the room re-applies. A guest of another build never
+reaches this path: it is refused at the build check. Online, a pick travels as the
+lobby's typed room data, not as these words, so the online wire is unchanged.
 loaded: the mod ships `ares.mix`, or the Ares setting is On) the seed's effective digest
 also covers its `UrbanAreas=` key and the generated rules digest Ares' `[Urban]` lists;
 the rules agreement already covers which way each game
