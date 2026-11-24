@@ -868,6 +868,13 @@ impl RuleSet {
         self.reads_ares_way
     }
 
+    /// Whether the path batch's shared goal field plays in this game. The
+    /// `[VERA] SharedGoalField=` key defaults to off.
+    #[inline]
+    pub(crate) fn shared_goal_field(&self) -> bool {
+        self.vera_features.shared_goal_field
+    }
+
     /// Whether the code that needs Ares' own Rules takes its Ares form in this
     /// game: the superweapons, production, power and money. Their Ares arms
     /// read data only Rules read the Ares way hold (the SWTypeExt metadata
