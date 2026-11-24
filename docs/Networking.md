@@ -136,6 +136,7 @@ build check first, and a rollback reads and compares the folder's AI INI as that
 did. With a
 mod in use ([modding guide](modding.md#the-mods-folder)) it also covers every file in the mod's
 folder but `mod.ini`, `veraui.ini` and `mod-files.txt`, by path and content, so players whose copies of a mod differ are
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp5ycq35qi/ours
 <<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp530fljc6/ours
 refused as on any rules difference. A file that only shows, plays or tells one player
 something is left out by the ending of its name (`mod_files::SHOWN_KINDS`): text tables
@@ -154,6 +155,9 @@ first, and a rollback compares those files again. The effective declarations fro
 =======
 refused as on any rules difference. The effective declarations from `mod.ini` that
 >>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp530fljc6/theirs
+=======
+refused as on any rules difference. The effective declarations from `mod.ini` that
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp5ycq35qi/theirs
 select what a match plays and the modes and maps a game offers also take part in this
 agreement: the Rules, Art, AI, mode roster and map catalog files
 (`IniRoots::agreed_files`), every archive name and the Ares requirement. Its display
@@ -297,6 +301,22 @@ that the watch list could not refresh, and again when a watch-list refresh
 succeeds. A room-list reply cannot clear that warning. A lobby from before
 watching still answers 404 and leaves an empty watch list. Older games
 keep their previous refresh messages.
+
+A spent rate budget refuses one request with 429 `rate_limited` and the wait
+until the budget refills, not the session. The client waits that long, asks
+again, and its player stays in the room; after a few refusals in a row the
+player hears once that the lobby is limiting this connection. A released game
+counts the same refusal as a failed poll, so in a mixed room the older client
+may end its own session while the newer one waits, and the room itself keeps
+its rules. After a lobby rollback a refusal that names no `rate_limited` code
+is answered as it was before, and a lobby that names no wait leaves the client
+with its own short wait.
+
+A match whose event history expired is recovered from the lobby
+([lobby protocol](lobby-protocol.md)). A recovery that does not reach the
+lobby does not leave the room waiting for one that will not come: the client
+asks again within seconds, tells its player that the lobby is not answering,
+and counts the run like any other unanswered poll.
 
 The online lobby's Options page has a Translate Chat Into list: Off, or one of 14
 languages, saved as `[VERA] TranslateChat=`, and under it a Translate in Matches box, on
