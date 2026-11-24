@@ -226,6 +226,30 @@ fn startup_asset_or_error<T>(result: Result<T>, error: &mut Option<String>) -> O
     }
 }
 
+/// The process Rules the startup needs, and the compatibility projection.
+///
+/// A rules file the game cannot read is outside data: the startup keeps the
+/// error card, so the shell says what failed instead of opening a menu that
+/// starts games with no rules, and no mod is blamed for it.
+fn load_startup_rules(
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    assets: &crate::assets::asset_manager::AssetManager,
+    error: &mut Option<String>,
+) -> (
+    Option<crate::rules::ruleset::RuleSet>,
+    Option<crate::rules::ini_parser::IniFile>,
+) {
+    startup_asset_or_error(
+        process_assets
+            .initialize_sources_if_needed(assets)
+            .map_err(|error| {
+                anyhow::Error::msg(error).context(crate::i18n::tr("VERA:RulesLoadFailed"))
+            }),
+        error,
+    )
+    .unwrap_or((None, None))
+}
+
 /// A startup failure in the language in use, for the error card.
 ///
 /// `std::io::Error`'s own message is in the host's language, which need not
@@ -380,7 +404,7 @@ impl App {
                 }
                 Ok(config)
             });
-        let mut game_config = startup_asset_or_error(game_config, &mut main_menu_shell_error);
+        let game_config = startup_asset_or_error(game_config, &mut main_menu_shell_error);
         if let Some(config) = &game_config {
             crate::map::source::set_downloaded_maps_dir(config.paths.downloaded_maps_dir());
             crate::render::locomotor_visual::set_high_terrain_building_lift(
@@ -403,16 +427,6 @@ impl App {
             options_load.startup_shell_screen,
         );
         let options_profile = options_load.retained_profile;
-        // RA2 mode holds for the whole launch, as the mod does: the `-ra2`
-        // switch or the saved Options choice, before any archive or CSF opens.
-        if let Some(config) = game_config.as_mut() {
-            config.use_ra2_mode(
-                options_profile.ra2_mode && crate::ui::main_menu_dialogs::options::HAS_RA2_MODE,
-            );
-        }
-        if crate::util::ra2_launch::enabled() {
-            log::info!("RA2 mode for this start");
-        }
         personal_rules.set_terrain_deformation(options_profile.terrain_deformation);
         personal_rules.set_superweapon_limit(i32::from(options_profile.superweapon_limit));
         personal_rules.set_building_production_queue(options_profile.building_production_queue);
@@ -805,7 +819,7 @@ impl App {
                     &bit_font,
                     gpu.config.width,
                     gpu.config.height,
-                    options_profile.plays_yr_original_style(),
+                    options_profile.yr_original_style,
                 )
                 .map_err(|err| log::warn!("Could not build retail startup splash: {err:#}"))
                 .ok()
@@ -865,15 +879,12 @@ impl App {
                 .with_personal_rules(personal_rules)
                 .with_ares_setting(ares_setting);
             process_assets.csf = startup_csf;
-            let (startup_rules, startup_rules_projection) = startup_asset_manager
-                .as_ref()
-                .and_then(|assets| {
-                    process_assets
-                        .initialize_sources_if_needed(assets)
-                        .map_err(|error| log::warn!("Startup sources unavailable: {error}"))
-                        .ok()
-                })
-                .unwrap_or((None, None));
+            let (startup_rules, startup_rules_projection) = match startup_asset_manager.as_ref() {
+                Some(assets) => {
+                    load_startup_rules(&mut process_assets, assets, &mut main_menu_shell_error)
+                }
+                None => (None, None),
+            };
             // Return to the host only after the process Rules registry is complete.
             InitializationStep::pending(window.clone(), move || {
                 if let Some(assets) = startup_asset_manager.as_mut() {
@@ -1007,8 +1018,8 @@ impl App {
                     .as_ref()
                     .and_then(|config| config.profile.player_name())
                 {
-                    skirmish_shell_state.player_name =
-                        crate::ui::skirmish_shell::player_name_from_profile(profile_name);
+                    skirmish_shell_state.player_name_edit =
+                        crate::ui::skirmish_shell::PlayerNameEditState::with_name(profile_name);
                 }
                 crate::ui::skirmish_shell::repair_teams_for_selected_mode(
                     &mut skirmish_shell_state,
@@ -1074,16 +1085,8 @@ impl App {
                         music_player.is_some(),
                         sfx_player.is_some(),
                     );
-                // Player-supplied in-match music: read once at startup from
-                // <settings>/musics/music.ini. Any absence or error keeps the
-                // retail playlist; this is a VERA-only, data-gated extension.
-                let custom_music = game_config
-                    .as_ref()
-                    .and_then(|config| crate::audio::custom_music::load(&config.paths.musics_dir()));
-                let mut startup_theme = crate::audio::theme::ThemeRuntime::default();
-                startup_theme.set_custom_music(custom_music);
                 let mut startup_audio_runtime = crate::app::audio_runtime::AppAudioRuntime {
-                    theme: startup_theme,
+                    theme: crate::audio::theme::ThemeRuntime::default(),
                     service_clock: crate::audio::arbiter::AudioServiceClock::default(),
                     music_player,
                     sfx_player,
@@ -1174,15 +1177,17 @@ impl App {
                     in_game_menu: crate::ui::pause_menu::InGameMenuState::default(),
                     modal_latch: true,
                     pause_menu_has_saves: false,
-                    dialog_ui: Default::default(),
-                    connection_ui: Default::default(),
+                    pause_menu_interaction: Default::default(),
                     pause_menu_template: Default::default(),
                     internet_pause: Default::default(),
                     options_page: None,
                     options_page_category: None,
                     abort_secondary: Default::default(),
                     sound_dialog: None,
-                    diplomacy_page: Default::default(),
+                    abort_buttons: Default::default(),
+                    surrender_buttons: Default::default(),
+                    diplomacy: Default::default(),
+                    restate: Default::default(),
                     restate_text: String::new(),
                     saved_game_browser: None,
                     in_game_options: startup_in_game_options,
@@ -1303,7 +1308,6 @@ impl App {
             frontend: crate::app::frontend::state::FrontendState {
                 shell_dialog_background: None,
                 asset_import: Default::default(),
-                status_card: Default::default(),
                 campaign_speed_control: startup_options.campaign_speed_control,
                 external_launch: false,
                 external_launch_error: None,
@@ -1357,6 +1361,7 @@ impl App {
                 status_screen_drawn: false,
                 shell_first_paint_slide: None,
                 shell_slide_active_shell: None,
+                shell_slide_generation: 0,
                 shell_monitor: Default::default(),
                 shell_page_title: crate::ui::shell::static_reveal::PresentedKind1Static::new(
                     crate::ui::shell::static_reveal::HEADING_KIND1,
@@ -1392,10 +1397,18 @@ impl App {
                 wol_room_unranked: false,
                 wol_room_watching: Default::default(),
                 network_setup_protocol: None,
-                wol_art: Vec::new(),
+                wol_welcome_art: None,
+                wol_login_art: None,
+                wol_lobby_art: None,
+                wol_options_art: None,
+                wol_auto_login_art: None,
+                wol_my_info_art: None,
+                wol_buddy_art: None,
+                wol_quick_match_art: None,
                 wol_buddies: Default::default(),
                 wol_test_buddies: crate::app::shell_wol::test_service_buddies(),
                 wol_test_guest: Default::default(),
+                wol_sound_options_art: None,
                 wol_lobby_globals: Default::default(),
                 wol_preferences: Default::default(),
                 score_page: None,
@@ -1618,6 +1631,39 @@ mod tests {
             startup_asset_or_error::<()>(Err(anyhow::anyhow!("later artwork failure")), &mut error);
             assert_eq!(error.as_deref(), Some(first.as_str()));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_rules_file_the_game_cannot_read_keeps_the_startup_error_screen() {
+        // The rules file is outside data: a game whose RULESMD.INI cannot be
+        // read must say so on the error card instead of opening a menu that
+        // starts games with no rules.
+        let root = std::env::temp_dir().join(format!("vera-startup-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = AssetManager::from_loose_root_for_test(&root);
+        let mut process_assets = crate::app::process_assets::ProcessAssets::new(
+            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
+            false,
+        );
+        let mut error = None;
+        let (rules, projection) = load_startup_rules(&mut process_assets, &assets, &mut error);
+        assert!(rules.is_none());
+        assert!(projection.is_none());
+        let text = error
+            .clone()
+            .expect("the error screen must receive the failure");
+        // The card tells the player in the language in use, and names the
+        // file whose failure is the diagnosis.
+        assert!(
+            text.contains(&crate::i18n::tr("VERA:RulesLoadFailed")),
+            "{text}"
+        );
+        assert!(text.contains("rulesmd.ini"), "{text}");
+        // Later failures must not replace the original diagnosis.
+        startup_asset_or_error::<()>(Err(anyhow::anyhow!("later artwork failure")), &mut error);
+        assert_eq!(error.as_deref(), Some(text.as_str()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
