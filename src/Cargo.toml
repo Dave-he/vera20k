@@ -29,6 +29,15 @@ path = "bin/sim-bench.rs"
 # Headless skirmish control over JSON Lines (play_cli/README.md).
 name = "vera20k-play"
 path = "bin/vera20k-play.rs"
+
+[[bin]]
+name = "ai-eval"
+path = "bin/ai-eval.rs"
+
+[[bin]]
+name = "ai-train"
+path = "bin/ai-train.rs"
+
 # The saved-game layout id the browser build compiles in (tools/wasm/build.py).
 [[bin]]
 name = "snapshot-layout"
