@@ -75,6 +75,10 @@ fn assert_retail_embedded_shadow(expected_type: &str, expected_frame_count: u16)
         &scene.runtime,
         &Default::default(),
         false,
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp3f8vpudw/ours
+=======
+        None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp3f8vpudw/theirs
     );
     let record = presented.object(actor_id).unwrap();
     let type_id = sim.interner().resolve(entity.type_ref());

@@ -118,6 +118,10 @@ impl Patriot {
             &self.runtime,
             &Default::default(),
             false,
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpr1yv23e4/ours
+=======
+            None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpr1yv23e4/theirs
         );
         let input = ShpInputs {
             runtime: &self.runtime,
@@ -180,7 +184,12 @@ fn retail_patriot_turret_appears_on_the_last_buildup_frame() {
             crate::app::presentation::frame::PresentationFrame::capture(
                 &scene.runtime,
                 &Default::default(),
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpr1yv23e4/ours
                 false
+=======
+                false,
+                None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpr1yv23e4/theirs
             )
             .object(scene.id)
             .unwrap(),

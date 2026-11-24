@@ -204,6 +204,10 @@ fn gate_piece(
         runtime,
         &Default::default(),
         false,
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpxu4ckqxn/ours
+=======
+        None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpxu4ckqxn/theirs
     );
     let input = ShpInputs {
         runtime,
