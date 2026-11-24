@@ -96,10 +96,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
                     if !(dialog.wol() && !dialog.host) {
                         App::leave_shell_dialog(
                             state,
-                            crate::app::frontend::shell_transition::ShellSlideKind::NetworkSetup(
-                                dialog,
-                            ),
-                            crate::app::shell_network_setup::commit_back,
+                            shell_transition::ShellExitThen::NetworkSetupBack(dialog),
                         );
                     }
                 }
@@ -117,8 +114,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
             {
                 App::leave_shell_dialog(
                     state,
-                    crate::app::frontend::shell_transition::ShellSlideKind::NetworkSetup(dialog),
-                    crate::app::shell_network_setup::open_choose_map,
+                    shell_transition::ShellExitThen::NetworkSetupChooseMap(dialog),
                 );
             }
             Ok(())
@@ -143,14 +139,12 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
                 && let Some(ui) = state.frontend.multiplayer_setup.as_mut()
             {
                 ui.page_rows(&view.pages, forward);
-                crate::app::input::multiplayer_setup::drop_pointer(state, true);
             }
             Ok(())
         }
-        SetupAction::GameOptions(open) => {
-            crate::app::input::multiplayer_setup::drop_pointer(state, true);
+        SetupAction::OpenBox(open) => {
             if let Some(ui) = state.frontend.multiplayer_setup.as_mut() {
-                ui.show_game_options(open);
+                ui.show_box(open);
             }
             Ok(())
         }
@@ -159,10 +153,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
             Ok(())
         }
         SetupAction::MapOffer { download } => {
-            crate::app::input::multiplayer_setup::drop_pointer(state, false);
             let Some(ui) = state.frontend.multiplayer_setup.as_mut() else {
                 return;
             };
+            ui.cancel_pointer();
             if download {
                 if let Some(offer) = ui.map_offer.as_mut() {
                     offer.downloading = true;
@@ -172,6 +166,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
                 ui.map_offer = None;
                 apply_action(state, SetupAction::Back);
             }
+            state.platform.window.request_redraw();
             Ok(())
         }
         SetupAction::Page => {
@@ -201,6 +196,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
     if let Err(error) = result {
         log::warn!("network setup command refused: {error:#}");
     }
+    state.platform.window.request_redraw();
 }
 
 pub(super) fn queue(state: &mut AppState, request: NetworkSetupRequest) {
@@ -474,13 +470,13 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
             }
         }
         SetupColumn::Start => {
-            slot.start_position = if value < 0 {
-                LaunchStartPosition::Auto
-            } else {
-                LaunchStartPosition::Position(value as u8)
-            }
+            slot.start_position = LaunchStartPosition::from_shell_value(value)
+                .ok_or_else(|| anyhow::anyhow!("start outside the shell's start domain"))?
         }
-        SetupColumn::Team => slot.team = LaunchTeam::from_shell_value(value),
+        SetupColumn::Team => {
+            slot.team = LaunchTeam::from_shell_value(value)
+                .ok_or_else(|| anyhow::anyhow!("team outside the shell's team domain"))?
+        }
         SetupColumn::Player => unreachable!(),
     }
     // A VERA room's guest watches with Observer and plays with a side; the

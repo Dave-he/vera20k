@@ -118,24 +118,6 @@ struct ObservedParticipant {
     last_seen: u32,
 }
 
-/// VERA: an outside-data clamp. gamemd's receive adds each new name to its
-/// growable game list (`0x005E038F`); here a new sender is ignored while the
-/// list is full, listed rows keep refreshing, and the `0x005DB720` expiry frees
-/// rows. It bounds what each advertisement re-projects and compares.
-const MAX_LAN_GAMES: usize = 64;
-
-/// VERA: the same clamp for lobby player observations. A row is kept per sender
-/// and message kind, so a player sending both Presence and ParticipantDetails
-/// takes two.
-const MAX_LAN_PARTICIPANTS: usize = 256;
-
-/// VERA: rows one IPv4 address may hold in each table, so one machine sending
-/// from many ports cannot fill a table. A game binds the one LAN port, so an
-/// honest address holds one game and two observations; the rest is room for
-/// machines behind one address.
-const MAX_LAN_GAMES_PER_ADDRESS: usize = 4;
-const MAX_LAN_PARTICIPANTS_PER_ADDRESS: usize = 8;
-
 /// How long a player the host kicks from VERA's room is kept out of it.
 const KICK_KEEP_OUT_BUCKETS: u32 = super::match_runtime::frame_pacer::frame_bucket(5 * 60 * 1000);
 
@@ -507,9 +489,7 @@ impl LanService {
     /// (`0x005E018D..0x005E0233`) finds the row by name and moves its address
     /// only when the game turns open, so same-named hosts share one row; here
     /// each sender keeps its own row, and a rematch guest rejoins its original
-    /// host. The usual `0x005DB720` expiry retires stale entries, and a new
-    /// sender is ignored while [`MAX_LAN_GAMES`] are listed, or
-    /// [`MAX_LAN_GAMES_PER_ADDRESS`] from its address.
+    /// host. The usual `0x005DB720` expiry retires stale entries.
     fn record_advertised_game(
         &mut self,
         endpoint: SocketAddrV4,
@@ -525,50 +505,11 @@ impl LanService {
             record.name = name;
             record.open = open;
             record.last_seen = now;
-        } else if self.games.len() < MAX_LAN_GAMES
-            && self
-                .games
-                .iter()
-                .filter(|record| record.endpoint.ip() == endpoint.ip())
-                .count()
-                < MAX_LAN_GAMES_PER_ADDRESS
-        {
+        } else {
             self.games.push(DiscoveryRecord {
                 endpoint,
                 name,
                 open,
-                last_seen: now,
-            });
-        }
-    }
-
-    /// Keeps the latest message of its kind from each sender for BB's player
-    /// list; a new row is ignored while [`MAX_LAN_PARTICIPANTS`] are held, or
-    /// [`MAX_LAN_PARTICIPANTS_PER_ADDRESS`] from its address.
-    fn record_observed_participant(
-        &mut self,
-        endpoint: SocketAddrV4,
-        message: LanMessage,
-        now: u32,
-    ) {
-        if let Some(peer) = self
-            .observed_participants
-            .iter_mut()
-            .find(|peer| peer.endpoint == endpoint && peer.message.kind() == message.kind())
-        {
-            peer.message = message;
-            peer.last_seen = now;
-        } else if self.observed_participants.len() < MAX_LAN_PARTICIPANTS
-            && self
-                .observed_participants
-                .iter()
-                .filter(|peer| peer.endpoint.ip() == endpoint.ip())
-                .count()
-                < MAX_LAN_PARTICIPANTS_PER_ADDRESS
-        {
-            self.observed_participants.push(ObservedParticipant {
-                endpoint,
-                message,
                 last_seen: now,
             });
         }
@@ -1241,9 +1182,12 @@ pub(super) fn verify_setup_agreement(state: &mut AppState) -> anyhow::Result<()>
         }
     };
     if expected != actual {
-        // VERA: say what this game changes. The build is the same: the join
-        // refuses another, and so does `options::admit_host_room`.
-        let message = super::shell_network_setup::agreement::rules_differ_text(state);
+        // VERA: with the same build, say what this game changes.
+        let message = if expected.version == actual.version {
+            super::shell_network_setup::agreement::rules_differ_text(state)
+        } else {
+            crate::i18n::tr("VERA:LanClientsDiffer")
+        };
         reject_setup_compatibility(state, &message);
         anyhow::bail!("LAN selected-mode agreement mismatch");
     }
@@ -1623,8 +1567,7 @@ fn advance_departure(state: &mut AppState, now: u32, service_ok: bool) -> bool {
             let dialog = super::shell_network_setup::dialog(state);
             super::App::leave_shell_dialog(
                 state,
-                crate::app::frontend::shell_transition::ShellSlideKind::NetworkSetup(dialog),
-                crate::app::shell_network_setup::commit_back,
+                super::frontend::shell_transition::ShellExitThen::NetworkSetupBack(dialog),
             );
         }
         DepartureReason::Kicked => {
@@ -1795,13 +1738,12 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
             return Ok(());
         }
         if let Some(chat) = message.in_game_chat_fields() {
-            let (name, color) = super::match_runtime::network_match::chat_sender(
-                &state.match_state.session,
-                incoming.source,
-                message.name(),
+            super::input::chat::receive_packet(
+                state,
+                &message.name(),
                 chat.color as i32,
+                &chat.text(),
             );
-            super::input::chat::receive_packet(state, &name, color, &chat.text());
             return Ok(());
         }
         if let Some(taunt) = message.in_game_taunt_fields() {
@@ -1988,11 +1930,6 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     return Ok(());
                 }
                 anyhow::ensure!(text.first() == Some(&b'R'), "unknown player choices text");
-                let text = crate::util::native_string::widen_bytes(&text[1..]);
-                let values: Vec<_> = crate::rules::ini_value::strtok(&text, &[','])
-                    .map(crate::rules::ini_value::crt_atoi)
-                    .collect();
-                anyhow::ensure!(values.len() >= 4, "incomplete player choices");
                 let name = message.name();
                 let launch = state
                     .match_state
@@ -2007,22 +1944,38 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .network_endpoint_source(incoming.source)
                     .filter(|&source| launch.humans[source].name.eq_ignore_ascii_case(&name))
                     .ok_or_else(|| anyhow::anyhow!("player choices sender is not admitted"))?;
-                let mut choices =
-                    received_choices(values[0], values[1], &launch.humans[source].slot)?;
-                choices.start_position = if values[2] < 0 {
-                    crate::skirmish_launch::LaunchStartPosition::Auto
-                } else {
-                    crate::skirmish_launch::LaunchStartPosition::Position(u8::try_from(values[2])?)
-                };
-                choices.team = crate::skirmish_launch::LaunchTeam::from_shell_value(values[3]);
-                super::shell_network_setup::service_event(
-                    state,
-                    super::shell_network_setup::NetworkSetupEvent::PlayerChoices {
-                        index: source,
-                        choices,
-                        observer: values[0] == -3,
-                    },
-                )?;
+                // The guest's pick is read by the same owner the room
+                // publication uses, so a pick the host accepts is a pick the
+                // room re-applies.
+                let (mut choices, mut observer) =
+                    picks::decoded_player_choices(&text[1..], &launch.humans[source].slot)?;
+                // A guest's own seat and team pick keep to the room's teams.
+                let refused = state.match_state.session.admit_network_team(
+                    source,
+                    &mut choices,
+                    &mut observer,
+                );
+                let mut change = state
+                    .match_state
+                    .session
+                    .accept_lan_peer_choices(source, choices, observer)?;
+                change.options |= refused;
+                // A VERA room's guest who starts or stops watching changes
+                // rows: the roster, then the options, as WOL's R arm.
+                let mut deferred = Vec::new();
+                if change.roster && !options::publish_roster(state)? {
+                    deferred.push(super::shell_network_setup::NetworkSetupRequest::PublishRoster);
+                }
+                if change.options && !options::publish_options(state)? {
+                    deferred.push(super::shell_network_setup::NetworkSetupRequest::PublishOptions);
+                }
+                state
+                    .match_state
+                    .lan_service
+                    .as_mut()
+                    .ok_or_else(closed_visit)?
+                    .deferred_setup
+                    .extend(deferred);
             }
         }
         LanPayload::ReadyToGo => {
@@ -2227,7 +2180,7 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
             service.peer_admissions.insert(incoming.source, record);
             let mut local = state.frontend.multiplayer_shell_runtime.local_participant();
             local.raw_slot_index = Some(u8::try_from(fields.assigned_row)?);
-            local.slot = received_choices(fields.country, fields.color, &local.slot)?;
+            local.slot = picks::decoded_participant(fields.country, fields.color, &local.slot)?;
             local.role = crate::skirmish_launch::LaunchHumanRole::from_observer(
                 (several_observers || fields.assigned_row == fields.observer_row)
                     && fields.country == -3,
@@ -2455,12 +2408,13 @@ use super::{App, match_runtime, shell_lan, shell_network_setup};
 mod gameplay;
 mod lobby;
 mod online;
+mod picks;
 mod setup_room;
 pub(crate) use gameplay::{install_gameplay, return_transport};
 use gameplay::{send_bytes, send_sources};
 use lobby::{
     accept_participant, active_game_name, cancel_join, chat_line, chat_packet, confirm_join,
-    drain_requests, offer_join, project_games, received_choices,
+    drain_requests, offer_join, project_games,
 };
 #[cfg(test)]
 pub(crate) use online::DirectAdmission;
@@ -2508,7 +2462,7 @@ pub(crate) fn campaign_host_source(state: &AppState) -> Option<usize> {
 
 pub(crate) enum CampaignControlSend {
     Immediate,
-    Queued(crate::net::global::GlobalBatch),
+    Queued(u64),
 }
 
 pub(crate) fn send_campaign_control(
@@ -2549,8 +2503,8 @@ pub(crate) fn send_campaign_control(
         }
         return Some(CampaignControlSend::Immediate);
     }
-    let batch = if let Some(live) = state.match_state.live_network.as_mut() {
-        live.global_mut().send_reliable_batch(&bytes, &endpoints)
+    let discarded_at_enqueue = if let Some(live) = state.match_state.live_network.as_mut() {
+        live.enqueue_reliable_globals(&bytes, &endpoints)
     } else {
         state
             .match_state
@@ -2558,10 +2512,9 @@ pub(crate) fn send_campaign_control(
             .as_mut()?
             .transport
             .as_mut()?
-            .global_mut()
-            .send_reliable_batch(&bytes, &endpoints)
+            .enqueue_reliable_globals(&bytes, &endpoints)
     }?;
-    Some(CampaignControlSend::Queued(batch))
+    Some(CampaignControlSend::Queued(discarded_at_enqueue))
 }
 
 fn receive_campaign_control(state: &mut AppState, incoming: GlobalMessage) -> anyhow::Result<()> {
@@ -2636,13 +2589,14 @@ fn drain_match_requests(state: &mut AppState) {
             }
             NetworkSendRequest::Chat { recipients, text } => {
                 // BC6's chat writes [0x7EEF2C] (0x0046E126).
-                let session = &state.match_state.session;
-                let color = if session.cooperative_round().is_some() {
+                let color = if state.match_state.session.cooperative_round().is_some() {
                     crate::ui::wol_chat::PUBLIC_COLOR as i32
                 } else {
-                    super::match_runtime::network_match::local_source(session).map_or(-2, |local| {
-                        super::match_runtime::network_match::participant_color(session, local)
-                    })
+                    state
+                        .match_state
+                        .session
+                        .network_setup()
+                        .map_or(-2, |launch| launch.local_player().slot.color_shell_value())
                 };
                 let game_name = active_game_name(state).unwrap_or_default();
                 if let Ok(message) =
@@ -2652,11 +2606,11 @@ fn drain_match_requests(state: &mut AppState) {
                 }
             }
             NetworkSendRequest::Taunt { recipients, byte } => {
-                let session = &state.match_state.session;
-                let color = super::match_runtime::network_match::local_source(session)
-                    .map_or(-2, |local| {
-                        super::match_runtime::network_match::participant_color(session, local)
-                    });
+                let color = state
+                    .match_state
+                    .session
+                    .network_setup()
+                    .map_or(-2, |launch| launch.local_player().slot.color_shell_value());
                 let game_name = active_game_name(state).unwrap_or_default();
                 if let Ok(message) =
                     LanMessage::in_game_taunt(&local_name(state), color as u32, &game_name, byte)
