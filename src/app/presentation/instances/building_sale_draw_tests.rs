@@ -205,6 +205,12 @@ fn gate_piece(
         &Default::default(),
         false,
     );
+    let presented = crate::app::presentation::frame::PresentationFrame::capture(
+        runtime,
+        &Default::default(),
+        false,
+        None,
+    );
     let input = ShpInputs {
         runtime,
         frame: &presented,
