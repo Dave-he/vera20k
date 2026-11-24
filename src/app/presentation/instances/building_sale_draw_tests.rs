@@ -204,6 +204,7 @@ fn gate_piece(
         runtime,
         &Default::default(),
         false,
+        None,
     );
     let input = ShpInputs {
         runtime,
@@ -230,9 +231,8 @@ fn gate_piece(
         building_zshape: Some((0, 0)),
     };
     let order = NativeDisplayOrder::from_world(&runtime.simulation, None);
-    let mut planned = PlannedObjects::default();
+    let mut planned = Vec::new();
     build_shp_instances_from_inputs(&input, &mut planned, &order);
-    let planned = planned.into_owned();
     let piece = planned
         .iter()
         .find(|planned| planned.parent.id == gate)

@@ -118,6 +118,7 @@ impl Patriot {
             &self.runtime,
             &Default::default(),
             false,
+            None,
         );
         let input = ShpInputs {
             runtime: &self.runtime,
@@ -144,9 +145,8 @@ impl Patriot {
             building_zshape: None,
         };
         let order = NativeDisplayOrder::from_world(&self.runtime.simulation, None);
-        let mut planned = PlannedObjects::default();
+        let mut planned = Vec::new();
         build_shp_instances_from_inputs(&input, &mut planned, &order);
-        let planned = planned.into_owned();
         planned
             .iter()
             .find(|object| object.parent.id == self.id)
@@ -180,7 +180,8 @@ fn retail_patriot_turret_appears_on_the_last_buildup_frame() {
             crate::app::presentation::frame::PresentationFrame::capture(
                 &scene.runtime,
                 &Default::default(),
-                false
+                false,
+                None,
             )
             .object(scene.id)
             .unwrap(),

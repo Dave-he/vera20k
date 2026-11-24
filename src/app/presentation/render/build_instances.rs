@@ -196,15 +196,6 @@ fn convenience_info_lines_admitted(
 /// Build all game-world sprite instances: terrain tiles, map overlays, bridges,
 /// VXL units, SHP buildings/infantry, AnimClass objects, damage fires.
 /// Ground parents retain Display order; residual effect buckets still sort depth.
-/// The SHP visitor, as the unit visitor draws a Carryall's SHP cargo with it.
-fn shp_cargo<'a, V>(shp: &'a mut Option<V>) -> Option<&'a mut instances::ShpVisit<'a>>
-where
-    V: FnMut(instances::ShpDraw<'_>, &crate::app::presentation::frame::ObjectRecord) + 'a,
-{
-    shp.as_mut()
-        .map(|visit| visit as &mut instances::ShpVisit<'a>)
-}
-
 pub(super) fn build_world_instances(
     state: &mut AppState,
     sw: f32,
@@ -293,7 +284,7 @@ pub(super) fn build_world_instances(
             &own_order
         }
     };
-    let mut planned_objects = super::draw_plan_lowering::PlannedObjects::default();
+    let mut planned_objects = Vec::new();
     let mut bodies = Vec::new();
     instances::build_overlay_instances(
         state,
@@ -361,22 +352,34 @@ pub(super) fn build_world_instances(
         for member in frame.display_members(&runtime.simulation).objects() {
             let objects = &mut planned_objects;
             let slot = match member.kind {
-                ObjectKind::Record { slot, span } if window.reaches(span) => slot,
+                ObjectKind::Record { slot, span }
+                    if window.reaches(span)
+                        && frame
+                            .record_at(slot)
+                            .is_some_and(|entity| entity.is_scoped()) =>
+                {
+                    slot
+                }
                 ObjectKind::Record { slot, .. } => {
                     // The cross-check runs the visitors on the passed-by
-                    // object into a scratch list: debug builds only.
-                    if cfg!(debug_assertions) {
+                    // object into a scratch list: debug builds only. A
+                    // record the view could not reach has no screen answers
+                    // to plan with, so it is not asked.
+                    if cfg!(debug_assertions)
+                        && frame
+                            .record_at(slot)
+                            .is_some_and(|entity| entity.is_scoped())
+                    {
                         let draws_nothing = frame
                             .record_at(slot)
                             .zip(instances::layer_draw_band(member.layer))
                             .is_none_or(|(entity, band)| {
-                                let mut scratch =
-                                    super::draw_plan_lowering::PlannedObjects::default();
+                                let mut scratch = Vec::new();
                                 if let Some(visit) = units.as_mut() {
-                                    visit(&mut scratch, entity, band, shp_cargo(&mut shp));
+                                    visit(&mut scratch, entity, band);
                                 }
                                 if let Some(visit) = shp.as_mut() {
-                                    visit(instances::ShpDraw::Member(&mut scratch), entity);
+                                    visit(&mut scratch, entity);
                                 }
                                 scratch.is_empty()
                             });
@@ -407,12 +410,11 @@ pub(super) fn build_world_instances(
             ) else {
                 continue;
             };
-            // A Carryall's SHP cargo draws inside the Carryall's draw.
             if let Some(visit) = units.as_mut() {
-                visit(objects, entity, band, shp_cargo(&mut shp));
+                visit(objects, entity, band);
             }
             if let Some(visit) = shp.as_mut() {
-                visit(instances::ShpDraw::Member(objects), entity);
+                visit(objects, entity);
             }
         }
     }
@@ -457,13 +459,17 @@ pub(super) fn build_world_instances(
         // Prepare slot binding/light pieces without querying the shared FPS
         // latch. Each Anim's retained Display encounter admits and appends its
         // pieces; preparation shares that encounter's view.
-        let mut prepared_building_anims = super::draw_plan_lowering::PlannedObjects::default();
+        let mut building_anim_instances = Vec::new();
         instances::build_building_anim_instances(
             state,
             input.tactical_admission(),
-            &mut prepared_building_anims,
+            &mut building_anim_instances,
             display_order,
         );
+        let prepared_building_anims = building_anim_instances
+            .into_iter()
+            .map(|parent| (parent.parent.id, parent))
+            .collect();
         particle_draws = instances::build_display_effect_instances(
             input,
             &mut planned_objects,
@@ -487,7 +493,7 @@ pub(super) fn build_world_instances(
                 palette,
                 planned_objects.iter().map(|parent| parent.parent.id),
             );
-        for parent in planned_objects.iter_mut() {
+        for parent in &mut planned_objects {
             parent.brackets = brackets.remove(&parent.parent.id);
         }
     }
@@ -514,7 +520,7 @@ pub(super) fn build_world_instances(
             .as_ref(),
     ) {
         let speech_wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-        for parent in planned_objects.iter_mut() {
+        for parent in &mut planned_objects {
             parent.status = frame.object(parent.parent.id).map(|entity| {
                 let mut status = crate::app::presentation::ui_overlays::techno_extras_for_parent(
                     sim,
@@ -715,15 +721,14 @@ pub(super) fn build_world_instances(
     // of successful pixels. Empty body frames still have a retained parent.
     let building_body_opportunities = planned_objects
         .iter()
-        .filter(|parent| parent.is_building())
+        .filter(|parent| parent.building_pieces.is_some())
         .map(|parent| parent.parent.id)
         .collect();
     let building_status_text = build_building_status_instances(state, &building_body_opportunities);
     let mut object_layers = super::draw_plan_lowering::lower_object_instances(planned_objects);
     let mut fogged_objects = instances::build_fogged_instances(state);
-    // Bit_Blit seeds a raw frame, and a Unit composite, from its rect clipped
-    // to the view (`native_z::Z_GRADIENT_RAW_FRAME_FLAG`,
-    // `native_z::unit_composite`), which ends this far down.
+    // Bit_Blit seeds a raw frame from its rect clipped to the view
+    // (`native_z::Z_GRADIENT_RAW_FRAME_FLAG`), which ends this far down.
     let view_height = crate::app::input::camera::tactical_view_height(state);
     for instance in object_layers
         .iter_mut()
@@ -731,9 +736,7 @@ pub(super) fn build_world_instances(
         .chain(&mut fogged_objects.instances)
         .chain(&mut cell_bodies)
     {
-        if instance.z_gradient & crate::render::native_z::Z_GRADIENT_RAW_FRAME_FLAG != 0
-            || crate::render::native_z::unit_composite(instance.z_gradient)
-        {
+        if instance.z_gradient & crate::render::native_z::Z_GRADIENT_RAW_FRAME_FLAG != 0 {
             instance.draw_state.fx_params[3] = view_height;
         }
     }
@@ -1622,7 +1625,7 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
                 crate::app::presentation::sidebar_render::current_sidebar_chrome(state)
                     .and_then(|atlas| atlas.top_strip_thin)
                     .map_or(layout_spec.sidebar_width, |plate| plate.pixel_size[0]),
-                &state.csf_text("TXT_TIME_FORMAT_HOURS"),
+                &crate::app::frontend::shell_pass::resolve_csf(state, "TXT_TIME_FORMAT_HOURS"),
                 crate::app::presentation::sidebar_text::credits_tint(theme),
                 [
                     state.match_state.input.camera_x,

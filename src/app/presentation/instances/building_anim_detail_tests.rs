@@ -138,6 +138,7 @@ fn emit(
         &scene.runtime,
         &Default::default(),
         false,
+        None,
     );
     let record = frame.object(plant).unwrap();
     let order = NativeDisplayOrder::from_world(&sim, None);
@@ -171,7 +172,7 @@ fn emit(
     let mut house_colors = crate::map::houses::HouseColorMap::new();
     house_colors.insert(OWNER.to_owned(), HouseColorIndex(0));
     let hidden = Default::default();
-    let mut prepared = PlannedObjects::default();
+    let mut prepared = Vec::new();
     // Use the application's binding/material preparation and one shared Display
     // admission walk. Preparing a slot neither consumes the FPS latch nor makes
     // the prepared piece visible before its actual retained encounter.
@@ -209,7 +210,11 @@ fn emit(
         0,
         detail_level as i32,
     );
-    let mut parents = PlannedObjects::default();
+    let prepared = prepared
+        .into_iter()
+        .map(|parent| (parent.parent.id, parent))
+        .collect();
+    let mut parents = Vec::new();
     build_display_effect_instances(
         &DisplayEffectInputs {
             sim,
