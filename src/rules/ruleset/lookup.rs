@@ -858,6 +858,14 @@ impl RuleSet {
     #[inline]
     pub fn ra2(&self) -> bool {
         self.ra2
+=======
+    /// Whether VeraX plays in this game: its Rules layers or map hold a VeraX
+    /// key (`rules::verax_switch`). Every build reads this one answer, so a
+    /// game that ships the key plays the same everywhere.
+    #[inline]
+    pub fn verax(&self) -> bool {
+        self.verax
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp8cueqm0w/theirs
     }
 
     /// Whether this game's Rules were read the Ares way
