@@ -81,6 +81,7 @@ simulation, session and network command owners.
 - [SHP building turrets](ini-shp-turret-anims.md): the rules keys for a building turret drawn as a 32-frame animation.
 - [Sidebar build-list columns](sidebar-columns.md): the Options list that lays three to five build pictures a row inside the sidebar's own width.
 - [Skirmish cheat codes](skirmish-cheats.md) let you grant credits, reveal the map and spawn vehicles in an offline match.
+- [VERA’s own computer player](vera-ai.md) describes the opt-in tactics and the `[VeraAI]` rules keys.
 - [Terrain deformation](terrain-deformation.md): the skirmish Game Options box that lets explosions dent the ground and nukes leave craters.
 - [Superweapon Limit](superweapon-limit.md): the skirmish Game Options slider that allows up to 20 of each superweapon, each charging its own shot, and the `SuperWeaponPerBuilding=` key.
 - [Tiberian Sun ice](ts-ice.md): Firestorm's ice that heavy units crack and break, for a snow theater that ships the ice tiles.

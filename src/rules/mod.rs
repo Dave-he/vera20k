@@ -288,6 +288,7 @@ pub mod voxel_anim_type;
 pub mod voxel_asset_catalog;
 mod voxel_model_plan;
 pub mod voxel_frame_catalog;
+pub mod vera_ai;
 pub mod warhead_type;
 #[cfg(all(test, tests_rules_o_z))]
 mod warhead_verses_tests;

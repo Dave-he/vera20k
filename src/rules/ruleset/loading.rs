@@ -1990,6 +1990,9 @@ impl RuleSet {
             country_indices: country_side_registry.country_indices,
             side_ids: country_side_registry.side_ids,
             personalities,
+            vera_ai: crate::rules::vera_ai::VeraAiPolicy::from_ini(
+                ini.section_or_empty(crate::rules::vera_ai::SECTION),
+            ),
             commander_feedback: crate::rules::personality::parse_commander_feedback(ini),
             end_game_screens: crate::rules::end_game::parse_end_game_screens(
                 ini,
