@@ -359,7 +359,7 @@ fn ground_height_in_cell(
     cells: &NativeCellQuery<'_>,
     cell: NativeCellIdentity,
     point: DriveCoord,
-) -> Result<i32, String> {
+) -> i32 {
     let (level, slope) = cells.ground_fields(cell);
     ground_height_leptons(level, slope, point.x, point.y)
         .map_err(|error| format!("native ground query: {error:?}"))
@@ -367,17 +367,20 @@ fn ground_height_in_cell(
 
 /// Surface Z in leptons for a caller that already knows its layer. Keep the
 /// Map578080 lookup and its Dummy identity even on a corrected bridge.
+///
+/// The ground is a height and never a failure (see [`query_ground_height`]),
+/// so this answers a Z for every cell too.
 pub fn query_surface_z(
     cells: &NativeCellQuery<'_>,
     point: DriveCoord,
     on_bridge: bool,
-) -> Result<i32, String> {
+) -> i32 {
     let cell = cells.lookup_world(point.x, point.y);
     if on_bridge && let Some(deck) = corrected_deck_z(cells.terrain(), cell) {
-        return Ok(deck);
+        return deck;
     }
-    let ground = ground_height_in_cell(cells, cell, point)?;
-    Ok(z_at_height(ground, 0, on_bridge))
+    let ground = ground_height_in_cell(cells, cell, point);
+    z_at_height(ground, 0, on_bridge)
 }
 
 /// Deck Z for a caller that samples ground before its separate bridge lookup
@@ -467,9 +470,9 @@ pub(crate) fn navigation_should_be_on_bridge(
         return Ok(false);
     }
     let head_cell = cells.lookup_world(navigation.x, navigation.y);
-    let head_ground = ground_height_in_cell(cells, head_cell, navigation)?;
+    let head_ground = ground_height_in_cell(cells, head_cell, navigation);
     let current_cell = cells.lookup_world(current.x, current.y);
-    let current_ground = ground_height_in_cell(cells, current_cell, current)?;
+    let current_ground = ground_height_in_cell(cells, current_cell, current);
     if !on_bridge && current_ground.wrapping_sub(head_ground) > 3 * GROUND_LEVEL_HEIGHT_LEPTONS {
         return Ok(cells.flags(cells.lookup_world(navigation.x, navigation.y)) & 0x100 != 0);
     }
@@ -727,6 +730,35 @@ pub fn object_get_coords(
         y,
         z: object_world_z_leptons(entity, terrain),
     }
+}
+
+/// The cell an object physically stands in, as the Cell target the Foot
+/// missions anchor their scan on: the raw physical Map565730 Cell receiver,
+/// never Foot's HeadTo. Real map cells retain their canonical coordinates;
+/// the tagged Cell adapter does not yet preserve a retained Dummy pointer
+/// across subsequent stamps.
+///
+/// Without terrain the object's own cell division answers; with it, the
+/// canonical lookup of the object's world XY does. An object's cell is its
+/// ground cell whatever its layer, so an aircraft over the map answers the
+/// cell below it.
+pub(crate) fn physical_cell_target(
+    sim: &Simulation,
+    id: u64,
+) -> Option<crate::sim::combat::TargetKind> {
+    let actor = sim.substrate.entities.get(id)?;
+    let coord = position_world_coord(&actor.position);
+    let cell = sim.resolved_terrain.as_ref().map_or(
+        ((coord.x / 256) as i16, (coord.y / 256) as i16),
+        |terrain| {
+            let query = NativeCellQuery::canonical(terrain);
+            terrain.native_cell_coord(query.lookup_world(coord.x, coord.y))
+        },
+    );
+    Some(crate::sim::combat::TargetKind::Cell(
+        cell.0 as u16,
+        cell.1 as u16,
+    ))
 }
 
 /// Object virtual+A4: Object41BDD0 forwards GetCoords; Building4500A0 adds
