@@ -170,6 +170,7 @@ pub const NPATCH_ENABLED: bool = cfg!(feature = "npatch");
 /// change it; builds without the feature keep every stock path.
 pub const VERAX_ENABLED: bool = cfg!(feature = "verax");
 /// Whether this binary includes the NPBUG bug-fix extension. INIs cannot
+pub mod vera_ai;
 /// change it; builds without the feature keep every native path.
 pub const NPBUG_ENABLED: bool = cfg!(feature = "npbug");
 pub mod ares_switch;

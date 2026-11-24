@@ -31,6 +31,14 @@ path = "bin/sim-bench.rs"
 name = "snapshot-layout"
 path = "bin/snapshot-layout.rs"
 
+[[bin]]
+name = "ai-eval"
+path = "bin/ai-eval.rs"
+
+[[bin]]
+name = "ai-train"
+path = "bin/ai-train.rs"
+
 # External two-client LAN fault proof; absent from normal game builds.
 [[bin]]
 name = "lan-fault-proxy"

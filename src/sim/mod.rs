@@ -241,6 +241,8 @@ pub(crate) mod ai_unit_choice;
 pub(crate) mod naval_base_placement;
 pub mod replay;
 #[cfg(all(test, tests_sim_p_s))]
+/// VERA's own computer player: the tactics above the native build queue.
+pub(crate) mod vera_ai;
 mod replay_determinism_tests;
 pub mod runtime;
 pub mod selection;
