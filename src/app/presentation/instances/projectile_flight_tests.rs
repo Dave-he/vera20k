@@ -88,7 +88,7 @@ fn original_cannon_launch_motion_and_live_bridge_draw_form_one_production_chain(
             gravity: kind.gravity(),
         }),
         rules.general.gravity,
-        launch::fireat_launch_distance(origin, target, false),
+        launch::fireat_launch_distance(origin, target),
     );
     assert_eq!(
         i64::from(launch_speed),
@@ -270,17 +270,17 @@ fn original_cannon_launch_motion_and_live_bridge_draw_form_one_production_chain(
         terrain.shared_cell_dummy().stamp_coord(123, -44);
         let state_before = sim.state_hash();
         let dummy_before = terrain.shared_cell_dummy().snapshot();
-        let (ground, deck) =
-            floor_probe(terrain, projectile.position().x, projectile.position().y).unwrap();
+        let (ground, structural) =
+            floor_probe(terrain, projectile.position().x, projectile.position().y);
         assert_eq!(
-            deck.is_some(),
+            structural,
             flags & 0x100 != 0,
             "tick {tick} live structural flag"
         );
         let actual = geometry(
             projectile.position(),
             ground,
-            deck,
+            structural,
             projectile.on_bridge(),
             kind.shadow,
         );

@@ -62,7 +62,9 @@ use crate::sim::movement::ground_pose::{
 use crate::sim::terrain_object::TerrainObjectState;
 use crate::sim::world::Simulation;
 use crate::util::fixed_math::SimFixed;
-use crate::util::lepton::{LEPTONS_PER_LEVEL, WEAPON_RANGE_ALWAYS_IN_RANGE_LEPTONS};
+use crate::util::lepton::{
+    BRIDGE_DECK_HEIGHT_LEPTONS, LEPTONS_PER_LEVEL, WEAPON_RANGE_ALWAYS_IN_RANGE_LEPTONS,
+};
 use crate::util::native_ballistics::{
     BallisticGravity, ballistic_can_reach, ballistic_launch_speed,
 };
@@ -303,13 +305,7 @@ fn elevation_bonus_leptons(
     };
     let height = |[x, y]: [i32; 2]| {
         let cell = cells.lookup(((x / 256) as i16, (y / 256) as i16));
-        let view = crate::sim::map::bridge_topology::CellBridgeView::from_query(cells, cell);
-        if view.is_anchor()
-            && let Some(deck) = cells.terrain().corrected_high_bridge_deck_at(cell)
-        {
-            return i32::from(deck);
-        }
-        view.effective_height()
+        crate::sim::map::bridge_topology::CellBridgeView::from_query(cells, cell).effective_height()
     };
     let firer_height = height(object_center_xy(attacker));
     let drop = firer_height.wrapping_sub(height(target_xy)).max(0);
@@ -688,7 +684,7 @@ fn range_target_coords_3d(
             // Map queries use GetCoords (including a foundation centre).
             let own_z = i64::from(object_world_z_leptons(target, Some(cells.terrain())));
             let tz = if is_low_flying_in_query(target, cells, Some((rules, interner))) {
-                native_ground_target_z(tx as i32, ty as i32, cells)?
+                native_ground_target_z(tx as i32, ty as i32, cells)
             } else {
                 own_z
             };
@@ -699,7 +695,7 @@ fn range_target_coords_3d(
             // remains Object5F6B60 before InRange6F7332's ground snap.
             let point = target.world_coord();
             let z = if target.is_low_flying_in_query(Some(cells)) {
-                native_ground_target_z(point.x, point.y, cells)?
+                native_ground_target_z(point.x, point.y, cells)
             } else {
                 i64::from(point.z)
             };
@@ -717,25 +713,25 @@ pub(crate) fn native_cell_range_coords(
     let (x, y, mut z) = native_cell_own_coords(cell, cells)?;
     // Cell vt+0x50 (`0x004867E0`): true outside the WaterSet window.
     if !cells.terrain().native_cell_is_water_set_tile(cell) {
-        z = native_ground_target_z(x as i32, y as i32, cells)?;
+        z = native_ground_target_z(x as i32, y as i32, cells);
     }
     Some((x, y, z))
 }
 
 /// InRange6F7340/6F7353: first read ground through Map578080, then
 /// independently resolve Cell flags through Map565730. Both may stamp Dummy.
-pub(crate) fn native_ground_target_z(x: i32, y: i32, cells: &NativeCellQuery<'_>) -> Option<i64> {
+pub(crate) fn native_ground_target_z(x: i32, y: i32, cells: &NativeCellQuery<'_>) -> i64 {
     let ground = crate::sim::movement::ground_pose::query_ground_height(
         cells,
         crate::sim::components::DriveCoord { x, y, z: 0 },
-    )
-    .ok()?;
+    );
     let cell = cells.lookup_world(x, y);
-    Some(i64::from(if cells.flags(cell) & 0x100 != 0 {
-        crate::sim::movement::ground_pose::deck_surface_z(cells, cell, ground)
-    } else {
-        ground
-    }))
+    i64::from(ground)
+        + if cells.flags(cell) & 0x100 != 0 {
+            i64::from(BRIDGE_DECK_HEIGHT_LEPTONS)
+        } else {
+            0
+        }
 }
 
 /// InRange6F7601 first reads source flags; only a structural span reaches
@@ -749,19 +745,15 @@ fn native_source_under_bridge(
     if cells.flags(cell) & 0x100 == 0 {
         return false;
     }
-    let Ok(ground) = crate::sim::movement::ground_pose::query_ground_height(
+    let ground = crate::sim::movement::ground_pose::query_ground_height(
         cells,
         crate::sim::components::DriveCoord {
             x: src.0 as i32,
             y: src.1 as i32,
             z: 0,
         },
-    ) else {
-        return false;
-    };
-    let top = i64::from(crate::sim::movement::ground_pose::deck_surface_z(
-        cells, cell, ground,
-    ));
+    );
+    let top = i64::from(ground) + i64::from(BRIDGE_DECK_HEIGHT_LEPTONS);
     src.2 < top && target_z >= top
 }
 
@@ -861,19 +853,16 @@ pub(crate) fn fire_source_for_target(
         // 6F7821..6F7845 truncates signed world XY toward zero before the
         // packed CellCoord lookup5657A0. Source substitution is independent
         // of whether the target is an Abstract or retained Cell receiver.
-        let cell = cells.lookup(((x / 256) as i16, (y / 256) as i16));
-        let (cell_x, cell_y, cell_z) = native_cell_own_coords(cell, cells)?;
+        let (cell_x, cell_y, cell_z) =
+            native_cell_own_coords(cells.lookup(((x / 256) as i16, (y / 256) as i16)), cells)?;
         x = cell_x;
         y = cell_y;
-        z = if attacker.on_bridge() {
-            i64::from(crate::sim::movement::ground_pose::deck_surface_z(
-                cells,
-                cell,
-                cell_z as i32,
-            ))
-        } else {
-            cell_z
-        };
+        z = cell_z
+            + if attacker.on_bridge() {
+                i64::from(BRIDGE_DECK_HEIGHT_LEPTONS)
+            } else {
+                0
+            };
     }
 
     if is_high_flying_in_query(attacker, cells, Some(rules_context)) {
@@ -1146,7 +1135,6 @@ mod tests {
     use crate::sim::movement::locomotor::LocomotorState;
     use crate::sim::world::Simulation;
     use crate::util::fixed_math::{SIM_ZERO, SimFixed};
-    use crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS;
     use crate::util::lepton::{HIGH_FLIGHT_THRESHOLD_LEPTONS, LEPTONS_PER_LEVEL};
 
     fn ground_entity_at_level(level: u8) -> GameEntity {
@@ -2427,38 +2415,6 @@ mod tests {
             ),
             "attacker standing on the deck is above the strict source test"
         );
-    }
-
-    #[test]
-    fn fixed_deck_below_native_rise_drives_aim_and_the_inrange_source_gate() {
-        use crate::map::bridge_facts::{BRIDGE_FLAG_ANCHOR_SELF, BRIDGE_FLAG_STRUCTURAL};
-
-        let mut terrain = terrain_with_bridge_cells(&[(5, 5)]);
-        terrain.cell_mut_for_test(5, 5).unwrap().level = 6;
-        let anchor = terrain.native_cell_identity((5, 5));
-        terrain.write_native_cell_flags(anchor, BRIDGE_FLAG_ANCHOR_SELF | BRIDGE_FLAG_STRUCTURAL);
-        terrain.set_authored_high_bridge_deck(anchor, 8);
-        let aim = crate::sim::projectile::cell_target_coord(Some(&terrain), 5, 5);
-        assert_eq!(aim.z, 832);
-
-        let attacker = ground_attacker(5, 5, 6, "ATKR");
-        let target = TargetKind::Cell(5, 5);
-        let entities = Simulation::new();
-        let src = |z| (i64::from(aim.x), i64::from(aim.y), z);
-        assert!(!in_range_at(
-            &attacker,
-            src(831),
-            &target,
-            &terrain,
-            &entities
-        ));
-        assert!(in_range_at(
-            &attacker,
-            src(832),
-            &target,
-            &terrain,
-            &entities
-        ));
     }
 
     /// gamemd tests only the SOURCE cell's flag word. A bridge cell under the

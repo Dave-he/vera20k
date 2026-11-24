@@ -26,11 +26,12 @@ fn check_row(input: &Value, row: &Value, terrain: &ResolvedTerrainGrid) {
         xyz[1].as_i64().unwrap() as i32,
         xyz[2].as_i64().unwrap() as i32,
     );
-    let (ground, deck) = super::super::foot_depth::floor_probe(terrain, coord.x, coord.y).unwrap();
+    let (ground, structural) =
+        super::super::foot_depth::floor_probe(terrain, coord.x, coord.y);
     let actual = geometry(
         coord,
         ground,
-        deck,
+        structural,
         flag(input, "on_bridge", false),
         flag(input, "shadow", true),
     );

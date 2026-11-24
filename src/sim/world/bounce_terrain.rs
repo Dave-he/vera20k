@@ -28,27 +28,12 @@ impl<'a> BounceTerrain for ResolvedBounceTerrain<'a> {
                 (snapshot.level as u8, snapshot.slope_type)
             }
         };
-        crate::util::lepton::ground_height_leptons(level, slope, coord.x, coord.y).unwrap_or_else(
-            |_| {
-                log::warn!("Bounce ground slope {slope} outside native comparison domain");
-                0
-            },
-        )
+        crate::util::lepton::ground_height_leptons_clamped(level, slope, coord.x, coord.y)
     }
 
     fn selected_is_bridge(&self, cell: &Self::Cell) -> bool {
         // 439C23/439A6F test raw CellClass Flags100, not low-bridge identity.
         cell.bridge_flags_0x1180() & 0x100 != 0
-    }
-
-    fn selected_fixed_deck_z(&self, selected: &Self::Cell) -> Option<i32> {
-        let CellRef::Real(cell) = selected else {
-            return None;
-        };
-        let terrain = self.sim.resolved_terrain.as_ref()?;
-        let idx = terrain.native_fixed_cell_index(cell.rx as i16, cell.ry as i16)?;
-        let identity = crate::map::cell_index::NativeCellIdentity::Real(idx);
-        crate::sim::movement::ground_pose::corrected_deck_z(terrain, identity)
     }
 
     fn cell_height_level(&self, coord: IVec3) -> i32 {

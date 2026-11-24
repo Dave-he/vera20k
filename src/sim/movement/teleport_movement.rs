@@ -726,7 +726,7 @@ impl crate::sim::world::Simulation {
             // Original717EC0 startup establishes B0EC38=104.
             let deck = cells.flags(cell) & 0x100 != 0
                 && physical.z
-                    > super::ground_pose::query_ground_height(&cells, requested)?
+                    > super::ground_pose::query_ground_height(&cells, requested)
                         .wrapping_add(3 * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS);
             // 0x00718C7A..0x00718C80: every class but Infantry takes the Unit
             // arm; the latched one returned above.
@@ -904,7 +904,7 @@ impl crate::sim::world::Simulation {
         ) else {
             return Ok(None);
         };
-        let floor = super::ground_pose::query_ground_height(&cells, input)?;
+        let floor = super::ground_pose::query_ground_height(&cells, input);
         Ok(Some(super::walk_head::selected_head(
             input, slot, floor, deck,
         )))
@@ -1112,7 +1112,7 @@ impl crate::sim::world::Simulation {
         let own_cell = ((x / 256) as i16, (y / 256) as i16);
         let mut resolved =
             DriveCoord::from(crate::sim::cell_kernel::cell_center(own_cell.into(), 0));
-        resolved.z = super::ground_pose::query_ground_height(&cells, resolved)?;
+        resolved.z = super::ground_pose::query_ground_height(&cells, resolved);
         Self::object_raw_receiver_at(
             &mut self.substrate,
             &self.path_grid,
@@ -1429,10 +1429,9 @@ impl crate::sim::world::Simulation {
                     entity
                         .on_bridge
                         .store(terrain.native_cell_flags(cell) & 0x100 != 0);
-                    entity.position.store_cell_level_on_deck(
+                    entity.position.store_cell_level(
                         terrain.native_cell_ground_fields(cell).0,
                         entity.on_bridge(),
-                        terrain.corrected_high_bridge_deck_at(cell),
                     );
                 }
                 let on_bridge = entity.on_bridge();
@@ -1667,49 +1666,6 @@ mod tests {
             entity.teleport_state().is_none(),
             "harvester teleport should clean up in one frame"
         );
-    }
-
-    /// Process (`0x00719631..0x007196B2`) resolves the destination's bridge
-    /// before SetHeight(0): an arrival on a fixed high-bridge deck over a dip
-    /// stores that deck as its level, not the dip's ground plus four.
-    #[test]
-    fn an_arrival_over_a_dip_stores_the_decks_level() {
-        use crate::map::bridge_facts::{BridgeFlagStamp, BridgeStampFamily};
-        use crate::map::resolved_terrain::{test_flat_cell, test_grid};
-
-        let mut sim = crate::sim::world::Simulation::new();
-        // The anchor at level 5 puts the deck at 9; its lane (10, 9) is a dip.
-        let mut terrain = test_grid(32, 32, |x, y| {
-            let mut cell = test_flat_cell(x, y);
-            cell.level = if (x, y) == (10, 9) { 0 } else { 5 };
-            cell
-        });
-        terrain.apply_runtime_bridge_mark_stamp(
-            BridgeFlagStamp::new((10, 8), 0, true),
-            BridgeStampFamily::Nesw,
-        );
-        sim.install_resolved_terrain_for_new_map(terrain);
-        sim.substrate
-            .entities
-            .insert(teleport_owner(1, "CMIN", 20, 20));
-        assert!(arm_teleport(
-            sim.substrate.entities.get_mut(1).unwrap(),
-            DriveCoord::cell(10, 9, 0),
-            None,
-            &default_rules(),
-            true
-        ));
-
-        sim.process_teleport(
-            1,
-            crate::rules::ruleset::RuleSet::empty_for_test(),
-            &mut crate::sim::world::ObjectAiCtx::default(),
-        );
-
-        let entity = sim.substrate.entities.get(1).unwrap();
-        assert_eq!((entity.position.rx(), entity.position.ry()), (10, 9));
-        assert!(entity.on_bridge());
-        assert_eq!(entity.position.z(), 9);
     }
 
     /// Regression: non-harvester (Chrono Legionnaire path) still goes through the
