@@ -210,6 +210,9 @@ impl Simulation {
         };
         location.z = query_ground_height(&cells, location)
             .expect("direct strike ground query requires a supported native slope");
+=======
+        location.z = query_ground_height(&cells, location);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpohf61li8/theirs
         let target = cells.lookup(cell);
         if cells.flags(target) & 0x100 != 0 {
             location.z = deck_surface_z(&cells, target, location.z);

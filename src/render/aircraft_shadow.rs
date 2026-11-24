@@ -41,6 +41,9 @@ pub(crate) fn pose(
     let cell = lookup(coord);
     let floor =
         crate::util::lepton::ground_height_leptons(cell.level as u8, cell.ramp, x, y).ok()?;
+=======
+        crate::util::lepton::ground_height_leptons_clamped(cell.level as u8, cell.ramp, x, y);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpi5vda8fc/theirs
     let deck = cell.deck_z(floor);
     let deck_lift = deck.wrapping_sub(floor);
     let surface = if context.on_bridge { deck } else { floor };

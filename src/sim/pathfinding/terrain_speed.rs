@@ -225,7 +225,19 @@ fn ground_height_at_world(world: (i32, i32), cells: &NativeCellQuery<'_>) -> i32
             z: 0,
         },
     )
-    .unwrap_or(0)
+}
+
+/// The track surface is the whole-level high deck. An ordinary deck has the
+/// stock four-level lift above the signed cell level (Object5F5F00).
+fn track_grade_height(cells: &NativeCellQuery<'_>, world: (i32, i32), on_bridge: bool) -> i32 {
+    if on_bridge {
+        let cell = cells.lookup_world(world.0, world.1);
+        if cell != NativeCellIdentity::Dummy && cells.flags(cell) & BRIDGE_FLAG_STRUCTURAL != 0 {
+            let level = i32::from(cells.ground_fields(cell).0 as i8);
+            return ground_pose::deck_surface_z(cells, cell, level * GROUND_LEVEL_HEIGHT_LEPTONS);
+        }
+    }
+    ground_height_at_world(world, cells)
 }
 
 /// The track surface is the whole-level high deck. An ordinary deck has the
