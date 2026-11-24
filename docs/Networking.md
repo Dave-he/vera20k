@@ -243,6 +243,22 @@ player sees the local reason, and the lobby tells the others the start was
 cancelled. An older game that refuses locally still leaves everyone waiting for
 the admission timeout. No packets or lobby changes are needed.
 A start whose 30-second relay admission runs out tells a player whose `relay_ready` the
+A spent rate budget refuses one request with 429 `rate_limited` and the wait
+until the budget refills, not the session. The client waits that long, asks
+again, and its player stays in the room; after a few refusals in a row the
+player hears once that the lobby is limiting this connection. A released game
+counts the same refusal as a failed poll, so in a mixed room the older client
+may end its own session while the newer one waits, and the room itself keeps
+its rules. After a lobby rollback a refusal that names no `rate_limited` code
+is answered as it was before, and a lobby that names no wait leaves the client
+with its own short wait.
+
+A match whose event history expired is recovered from the lobby
+([lobby protocol](lobby-protocol.md)). A recovery that does not reach the
+lobby does not leave the room waiting for one that will not come: the client
+asks again within seconds, tells its player that the lobby is not answering,
+and counts the run like any other unanswered poll.
+
 lobby took that another player's game could not reach the game server, a player whose
 relay answered but whose `relay_ready` the lobby never took that the lobby is busy or not
 responding, and a player whose relay never answered that their own game could not reach
@@ -265,6 +281,22 @@ world as the others, and an object's action-99 custom sound keeps the same sched
 That cue is silent for that player. On an action-99 object it also stops the object's
 previous custom sound. The original game does the same for a missing slot, but for a
 name that player's catalog lacks it lets the previous sound play out.
+A spent rate budget refuses one request with 429 `rate_limited` and the wait
+until the budget refills, not the session. The client waits that long, asks
+again, and its player stays in the room; after a few refusals in a row the
+player hears once that the lobby is limiting this connection. A released game
+counts the same refusal as a failed poll, so in a mixed room the older client
+may end its own session while the newer one waits, and the room itself keeps
+its rules. After a lobby rollback a refusal that names no `rate_limited` code
+is answered as it was before, and a lobby that names no wait leaves the client
+with its own short wait.
+
+A match whose event history expired is recovered from the lobby
+([lobby protocol](lobby-protocol.md)). A recovery that does not reach the
+lobby does not leave the room waiting for one that will not come: the client
+asks again within seconds, tells its player that the lobby is not answering,
+and counts the run like any other unanswered poll.
+
 Other actions that use an audio-catalog ordinal as a number (such as a timer with a
 sound-name parameter) still retain and hash that number, so real gameplay
 differences are refused. This changes no messages: older builds are
