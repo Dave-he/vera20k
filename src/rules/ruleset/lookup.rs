@@ -843,6 +843,14 @@ impl RuleSet {
     }
 
     /// Whether Phobos plays in this game: its Rules layers or map hold a key
+    /// Whether VeraX plays in this game: its Rules layers or map hold a VeraX
+    /// key (`rules::verax_switch`). Every build reads this one answer, so a
+    /// game that ships the key plays the same everywhere.
+    #[inline]
+    pub fn verax(&self) -> bool {
+        self.verax
+    }
+
     /// of a Phobos piece that runs in every build, or the build has the
     /// `phobos` feature (`rules::phobos_switch`). Sim and presentation read
     /// this one answer.
@@ -850,6 +858,12 @@ impl RuleSet {
     pub fn phobos(&self) -> bool {
         self.phobos
     }
+    /// Whether VeraX plays in this game: its Rules layers or map hold a VeraX
+    /// key (`rules::verax_switch`). Every build reads this one answer, so a
+    /// game that ships the key plays the same everywhere.
+    #[inline]
+    pub fn verax(&self) -> bool {
+        self.verax
 
     /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md): original
     /// Red Alert 2's rules where they differ from Yuri's Revenge. Sim and

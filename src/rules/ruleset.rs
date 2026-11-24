@@ -973,6 +973,9 @@ pub struct RuleSet {
     ares_prerequisites: Option<GenericPrerequisites>,
     /// Immutable projection of NativeRulesRegistryState's ordered armor catalog.
     ares_armors: Option<crate::rules::ares_armor::ArmorCatalog>,
+    /// Whether VeraX plays in this game, decided once from its Rules layers
+    /// by `rules::verax_switch`. Read through [`Self::verax`].
+    verax: bool,
     emp_sparkles: Option<String>,
     /// Whether Ares plays in this game, decided once from its Rules layers
     /// and `ares.mix` by `rules::ares_switch`. Read through [`Self::ares`].
@@ -980,10 +983,16 @@ pub struct RuleSet {
     /// VERA: the player's Ares setting Off is what keeps Ares from playing in
     /// this game. Read through [`Self::ares_kept_off`].
     ares_kept_off: bool,
+<<<<<<< HEAD
     /// Whether Phobos plays in this game, decided once from its Rules
     /// projection by `rules::phobos_switch`. Read through [`Self::phobos`].
     phobos: bool,
     /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md), decided once
+=======
+    /// Whether VeraX plays in this game, decided once from its Rules layers
+    /// by `rules::verax_switch`. Read through [`Self::verax`].
+    verax: bool,
+>>>>>>> feature/verax-data-switch
     /// at load from the launch's choice (`util::ra2_launch`). Read through
     /// [`Self::ra2`].
     ra2: bool,
