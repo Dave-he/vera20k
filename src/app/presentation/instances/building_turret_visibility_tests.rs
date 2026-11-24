@@ -118,6 +118,9 @@ impl Patriot {
             &self.runtime,
             &Default::default(),
             false,
+            &Default::default(),
+            false,
+            None,
         );
         let input = ShpInputs {
             runtime: &self.runtime,
@@ -181,6 +184,9 @@ fn retail_patriot_turret_appears_on_the_last_buildup_frame() {
                 &scene.runtime,
                 &Default::default(),
                 false
+                &Default::default(),
+                false,
+                None,
             )
             .object(scene.id)
             .unwrap(),
