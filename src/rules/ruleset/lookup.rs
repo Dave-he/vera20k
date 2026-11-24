@@ -851,6 +851,20 @@ impl RuleSet {
         self.phobos
     }
 
+    /// VERA's own switches, read from the `[VERA]` section of the rules
+    /// (`rules::vera_features`). The simulation reads the one it needs.
+    #[inline]
+    pub fn vera_features(&self) -> &crate::rules::vera_features::VeraFeatures {
+        &self.vera_features
+    }
+
+    /// Whether the path batch's shared goal field plays in this game: the
+    /// rules' `[VERA] SharedGoalField=` key, off with retail data.
+    #[inline]
+    pub fn shared_goal_field(&self) -> bool {
+        self.vera_features.shared_goal_field
+    }
+
     /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md): original
     /// Red Alert 2's rules where they differ from Yuri's Revenge. Sim and
     /// rules read this one answer; app, asset and INI-root code read the
@@ -858,6 +872,20 @@ impl RuleSet {
     #[inline]
     pub fn ra2(&self) -> bool {
         self.ra2
+    }
+
+    /// VERA's own switches, read from the `[VERA]` section of the rules
+    /// (`rules::vera_features`). The simulation reads the one it needs.
+    #[inline]
+    pub fn vera_features(&self) -> &crate::rules::vera_features::VeraFeatures {
+        &self.vera_features
+    }
+
+    /// Whether the path batch's shared goal field plays in this game: the
+    /// rules' `[VERA] SharedGoalField=` key, off with retail data.
+    #[inline]
+    pub fn shared_goal_field(&self) -> bool {
+        self.vera_features.shared_goal_field
     }
 
     /// Whether this game's Rules were read the Ares way
