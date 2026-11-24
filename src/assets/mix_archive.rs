@@ -342,11 +342,23 @@ impl MixArchive {
         self.get_by_id(mix_hash(name))
     }
 
+    /// Index of the first entry carrying `id`, in the archive's own order.
+    ///
+    /// `entries` is sorted by id with a stable sort, so members sharing an id
+    /// keep the order the index listed them. `binary_search_by_key` returns an
+    /// arbitrary member of that run, while `MixFileSystem__Resolve_First` @
+    /// `0x005B4430` scans head to tail and keeps the first, so every lookup
+    /// goes through this one rule.
+    fn first_entry_index(&self, id: i32) -> Option<usize> {
+        let index = self.entries.partition_point(|entry| entry.id < id);
+        (self.entries.get(index)?.id == id).then_some(index)
     /// Look up a file by its pre-computed hash ID.
     ///
     /// Uses binary search on the sorted index for O(log n) lookup.
     pub fn get_by_id(&self, id: i32) -> Option<&[u8]> {
         let index: usize = self.entries.binary_search_by_key(&id, |e| e.id).ok()?;
+        let entry: &MixEntry = &self.entries[index];
+        let index: usize = self.first_entry_index(id)?;
         let entry: &MixEntry = &self.entries[index];
         let data = self.data.as_slice();
 
@@ -364,11 +376,14 @@ impl MixArchive {
     /// Whether the index lists `id`, readable or not.
     pub fn contains_id(&self, id: i32) -> bool {
         self.entries.binary_search_by_key(&id, |e| e.id).is_ok()
+        self.first_entry_index(id).is_some()
     }
 
     /// [`Self::get_by_id`] as a share of the archive storage.
     pub fn get_shared_by_id(&self, id: i32) -> Option<SharedBytes> {
         let index: usize = self.entries.binary_search_by_key(&id, |e| e.id).ok()?;
+        self.entry_view(&self.entries[index]).map(SharedBytes)
+        let index: usize = self.first_entry_index(id)?;
         self.entry_view(&self.entries[index]).map(SharedBytes)
     }
 
@@ -377,6 +392,9 @@ impl MixArchive {
         let index: usize = match self.entries.binary_search_by_key(&id, |e| e.id) {
             Ok(index) => index,
             Err(_) => return Ok(None),
+        let index: usize = match self.first_entry_index(id) {
+            Some(index) => index,
+            None => return Ok(None),
         };
         let Some(data) = self.entry_view(&self.entries[index]) else {
             return Ok(None);
@@ -673,3 +691,10 @@ impl MixArchive {
         self.data.subrange(start, end)
     }
 }
+    fn a_repeated_id_resolves_to_the_first_entry_in_archive_order() {
+        // The archive listed one id four times; `from_data`'s stable sort keeps
+        // that order inside the id's run, and 5B4430 keeps the first of the run
+        // rather than whichever member a binary search lands on.
+        let body = b"aabbccdd".to_vec();
+            data: MixData::from_owned(body),
+        assert_eq!(archive.get_by_id(42), Some(b"aa".as_slice()));
