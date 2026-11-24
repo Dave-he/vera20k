@@ -20,7 +20,7 @@ use crate::sim::cell_rect::{CellRef, get_cellclass_fallback_leptons};
 use crate::sim::movement::ground_pose::{corrected_deck_z, z_at_height};
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::world::Simulation;
-use crate::util::lepton::{UnsupportedGroundSlope, ground_height_leptons};
+use crate::util::lepton::ground_height_leptons_clamped;
 use crate::util::native_x87::NativeF32Bits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -76,7 +76,7 @@ fn ground_height_for_selection(
     selection: &SelectedSparkCell<'_>,
     world_x: i32,
     world_y: i32,
-) -> Result<i32, SparkWorldError> {
+) -> i32 {
     debug_assert_eq!(selection.role, SparkCellSelectionRole::Ground);
     let (level, slope_type) = match &selection.cell {
         CellRef::Real(cell) => (cell.level, cell.slope_type),
@@ -85,8 +85,7 @@ fn ground_height_for_selection(
             (snapshot.level as u8, snapshot.slope_type)
         }
     };
-    ground_height_leptons(level, slope_type, world_x, world_y)
-        .map_err(|UnsupportedGroundSlope(slope)| SparkWorldError::UnsupportedSlope(slope))
+    ground_height_leptons_clamped(level, slope_type, world_x, world_y)
 }
 
 /// Constructor-only terrain query. Missing terrain retains the pre-existing
@@ -105,7 +104,21 @@ pub(super) fn constructor_ground_height(
         return Ok(None);
     };
     let selected = select_cell(terrain, SparkCellSelectionRole::Ground, world_x, world_y);
-    ground_height_for_selection(&selected, world_x, world_y).map(Some)
+    Ok(Some(ground_height_for_selection(&selected, world_x, world_y)))
+}
+
+fn selected_bridge_z(
+    terrain: &ResolvedTerrainGrid,
+    cell: &SelectedSparkCell<'_>,
+    ground: i32,
+) -> i32 {
+    let fixed_deck = match &cell.cell {
+        CellRef::Real(cell) => terrain
+            .native_fixed_cell_index(cell.rx as i16, cell.ry as i16)
+            .and_then(|idx| corrected_deck_z(terrain, NativeCellIdentity::Real(idx))),
+        CellRef::Dummy { .. } => None,
+    };
+    fixed_deck.unwrap_or_else(|| z_at_height(ground, 0, true))
 }
 
 fn selected_bridge_z(
@@ -137,6 +150,9 @@ pub(super) fn smoke_bridge_deck(
     }
     let ground = select_cell(terrain, SparkCellSelectionRole::Ground, coords.x, coords.y);
     let ground_z = ground_height_for_selection(&ground, coords.x, coords.y)?;
+=======
+    let ground_z = ground_height_for_selection(&ground, coords.x, coords.y);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp71010ulw/theirs
     Ok(Some(selected_bridge_z(terrain, &cell, ground_z)))
 }
 
@@ -206,7 +222,7 @@ impl<'a> SparkCollisionWorld<'a> {
             &candidate_ground,
             motion.candidate_coords.x,
             motion.candidate_coords.y,
-        )?;
+        );
 
         let candidate_cell = select(
             SparkCellSelectionRole::Cell,
@@ -402,7 +418,7 @@ pub(super) fn ares_spark_dies(
         return Ok(false);
     };
     let ground = select_cell(terrain, SparkCellSelectionRole::Ground, new.x, new.y);
-    let floor = ground_height_for_selection(&ground, new.x, new.y)?;
+    let floor = ground_height_for_selection(&ground, new.x, new.y);
     if new.z < floor {
         return Ok(true);
     }
