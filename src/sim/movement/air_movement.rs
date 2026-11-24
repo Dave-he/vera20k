@@ -235,6 +235,13 @@ pub fn object_height_in_query(
         Some(surface) => coord.z.wrapping_sub(surface),
         None => super::ground_pose::height_at_z(coord.z, 0, on_bridge),
     }
+    match cells {
+        Some(cells) => {
+            coord.z
+                .wrapping_sub(super::ground_pose::query_surface_z(cells, coord, on_bridge))
+        }
+        None => super::ground_pose::height_at_z(coord.z, 0, on_bridge),
+    }
 }
 
 /// Object virtual+50 /5F6B60. A marked grounded object is low; an unmarked
