@@ -931,6 +931,10 @@ impl App {
             ChooseMapModalButton::Cancel0x5c0 => Box::new(Self::close_choose_map_modal),
             ChooseMapModalButton::CreateRandomMap0x583 => {
                 Box::new(Self::commit_choose_map_random_map)
+                return Self::leave_choose_map_for_use(state, selection);
+            ChooseMapModalButton::Cancel0x5c0 => Box::new(Self::close_choose_map_modal),
+            ChooseMapModalButton::CreateRandomMap0x583 => {
+                Box::new(Self::commit_choose_map_random_map)
             }
             // VERA: stars or unstars the highlighted map.
             ChooseMapModalButton::Favorite => {
@@ -1124,6 +1128,11 @@ impl App {
         }
         let typed = event.text.as_deref().unwrap_or_default();
         typed.chars().any(|ch| !ch.is_control()) && Self::choose_map_search_text(state, typed)
+        if event.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
+            let backspace = vera20k_gui::InputEvent::Key(vera20k_gui::Key::Backspace);
+            return Self::choose_map_search_input(state, backspace);
+        let typed = event.text.as_deref().unwrap_or_default();
+        typed.chars().any(|ch| !ch.is_control()) && Self::choose_map_search_text(state, typed)
     }
 
     /// VERA's Esc menu (`app::shell_menu`): Esc stays with the seed browser,
@@ -1249,6 +1258,16 @@ impl App {
         state.frontend.shell_controller.focus_control(page, None);
     }
 
+    /// `0x102`'s proc runs the common handler first (`0x006AE40A`): every
+    /// move writes the help, which repaints the status line. A trackbar
+    /// holding the mouse keeps the dialog's hit test (`WM_NCHITTEST`,
+    /// `0x00622CCB`) from running until the release.
+    fn update_skirmish_shell_status_help(state: &mut AppState, x: i32, y: i32) {
+        use crate::ui::skirmish_shell::{SkirmishHoverTarget, page};
+    /// The name box `0x6A0` loses the keyboard focus.
+    pub(super) fn blur_player_name(state: &mut AppState) {
+        let page = crate::ui::skirmish_shell::page::DIALOG;
+        state.frontend.shell_controller.focus_control(page, None);
     /// `0x102`'s proc runs the common handler first (`0x006AE40A`): every
     /// move writes the help, which repaints the status line. A trackbar
     /// holding the mouse keeps the dialog's hit test (`WM_NCHITTEST`,
@@ -1540,6 +1559,8 @@ impl App {
             let (x, y) = state.match_state.input.cursor_px();
             Self::update_skirmish_shell_status_help(state, x, y);
         }
+            let (x, y) = state.match_state.input.cursor_px();
+            Self::update_skirmish_shell_status_help(state, x, y);
     }
 
     pub(super) fn handle_skirmish_shell_mouse_move(state: &mut AppState) {
@@ -1558,6 +1579,7 @@ impl App {
         {
             Self::skirmish_page_pointer(state, Pointer::Move);
         }
+            Self::skirmish_page_pointer(state, Pointer::Move);
         let (x, y) = state.match_state.input.cursor_px();
         Self::update_skirmish_shell_status_help(state, x, y);
     }
@@ -1592,6 +1614,11 @@ impl App {
             Self::play_page_cue(state, cue);
         }
     }
+        )
+    /// Plays a dialog's cues in order.
+    pub(super) fn play_cues(state: &mut AppState, cues: Vec<PageCue>) {
+        for cue in cues {
+            Self::play_page_cue(state, cue);
 }
 
 #[cfg(all(test, tests_app))]
@@ -1693,5 +1720,37 @@ mod tests {
             App::remap_record_index(Some("BRAVO.YRM"), Some(0), &[]),
             None
         );
+    }
+
+    /// A map the shell lists: the start only needs a name and a capacity.
+    fn listed_map() -> crate::map::scenario_menu::MapMenuEntry {
+        crate::map::scenario_menu::MapMenuEntry {
+            file_name: "TEST.MAP".to_owned(),
+            display_name: "Test".to_owned(),
+            author: None,
+            preview: crate::map::preview::PreviewSection::default(),
+            multiplayer_start_waypoints: Vec::new(),
+            player_capacity: 8,
+            preview_source_bounds: None,
+        }
+    }
+
+    /// The mode roster comes from the game's MPModesMD.INI, which may be
+    /// missing or unusable. Start Game then says so instead of doing
+    /// nothing.
+    #[test]
+    fn an_empty_mode_roster_says_the_modes_are_missing() {
+        let shell = crate::ui::skirmish_shell::SkirmishShellState::default();
+        let maps = [listed_map()];
+        let error = crate::ui::skirmish_shell::launch_session(&shell, &maps, &[], true)
+            .expect_err("an empty roster has no mode to start on");
+        assert!(matches!(
+            error,
+            crate::skirmish_launch::LaunchValidationError::NoSelectedMode { .. }
+        ));
+        let modal = App::skirmish_validation_modal_for_error(None, &error)
+            .expect("the start must say what is missing");
+        assert_eq!(modal.message, crate::i18n::tr("VERA:NoModesFound"));
+        assert!(!modal.message.contains("MISSING"), "{}", modal.message);
     }
 }
