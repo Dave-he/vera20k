@@ -102,6 +102,10 @@ Thumbs.db
 !/docs/map-format.md
 !/docs/terrain-deformation.md
 !/docs/superweapon-limit.md
+=======
+!/docs/shared-goal-field.md
+!/docs/vera-ai.md
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpjfqmqkoq/theirs
 !/docs/dormant-stock-rules.md
 !/docs/ts-ion-cannon.md
 !/docs/_config.yml
