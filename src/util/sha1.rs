@@ -1,6 +1,8 @@
 //! No-dependency SHA-1, the digest of gamemd's `SHAEngine`
 //! (`SHAPipe::Result` `0x0069E9E0`, init words `67452301..C3D2E1F0`), which
 //! `CCINIClass::GetCRC` (`0x00476D80`) runs over an INI's `SaveToPipe` bytes.
+//! Full blocks are read from the caller's bytes. Only the final, padded
+//! block or blocks need scratch space.
 
 /// SHA-1 of `bytes`.
 pub fn sha1_bytes(bytes: &[u8]) -> [u8; 20] {
@@ -51,6 +53,28 @@ pub fn sha1_bytes(bytes: &[u8]) -> [u8; 20] {
         for (slot, value) in state.iter_mut().zip([a, b, c, d, e]) {
             *slot = slot.wrapping_add(value);
         }
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
+    let mut final_block = [0; 64];
+    final_block[..tail.len()].copy_from_slice(tail);
+    final_block[tail.len()] = 0x80;
+    if tail.len() >= 56 {
+        compress(&mut state, &final_block);
+        final_block.fill(0);
+    let bit_length = (bytes.len() as u64).wrapping_mul(8);
+    final_block[56..].copy_from_slice(&bit_length.to_be_bytes());
+    compress(&mut state, &final_block);
+    let mut digest = [0_u8; 20];
+    for (chunk, word) in digest.chunks_exact_mut(4).zip(state) {
+        chunk.copy_from_slice(&word.to_be_bytes());
     }
     let mut digest = [0_u8; 20];
     for (chunk, word) in digest.chunks_exact_mut(4).zip(state) {
