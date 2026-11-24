@@ -96,8 +96,7 @@ pub(crate) struct SimHost {
     /// instead of copying the world whole.
     spare: Option<crate::sim::world::Simulation>,
     /// Time spent capturing frames and bringing the world copy up to date,
-    /// and how many of each, since the last report. A diagnostic counter in a
-    /// `Cell`: the draws that capture frames hold the host through `&`.
+    /// and how many of each, since the last report.
     snapshot_costs: std::cell::Cell<SnapshotCosts>,
     /// What the last lent job cost this thread: copying the frame when the
     /// job left ([`Self::lend`]), kept in `copy_cost` meanwhile, then the
@@ -178,20 +177,43 @@ impl SimHost {
     /// changes nothing; there this also starts the simulation worker for the
     /// first scenario that can use it.
     pub(crate) fn pass_may_run(&mut self, wait: bool) -> bool {
+        let ended = self.job_ended();
         #[cfg(all(
             feature = "wasm-threads",
             target_arch = "wasm32",
             target_os = "unknown"
         ))]
+        if ended {
+            self.worker_step();
+        }
+        ended || (wait && !BROWSER_THREADS)
+    }
+
+    /// The browser's simulation worker: start it for the first scenario that
+    /// can use it, and notice when it stopped. A worker that stopped lends
+    /// nothing more, so the game ticks on the main thread.
+    #[cfg(all(
+        feature = "wasm-threads",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    ))]
+    fn worker_step(&mut self) {
+        use crate::web::sim_worker;
+
         if let Some(worker) = &mut self.worker {
-            worker.running |= worker.ready.load(std::sync::atomic::Ordering::Acquire);
-        } else if self.is_installed()
-            && sim_thread_available()
-            && crate::web::sim_worker::available()
-        {
+            if sim_worker::stopped() {
+                // The worker is gone: it lends nothing more, so the game
+                // ticks on the main thread.
+                worker.running = false;
+                if self.is_installed() {
+                    sim_worker::report_worker_failure();
+                }
+            } else {
+                worker.running = worker.ready.load(std::sync::atomic::Ordering::Acquire);
+            }
+        } else if self.is_installed() && sim_thread_available() && sim_worker::available() {
             self.worker = Some(SimWorker::spawn());
         }
-        self.job_ended() || (wait && !BROWSER_THREADS)
     }
 
     /// Have the simulation thread call `wake` whenever a lent job ends.
@@ -214,16 +236,7 @@ impl SimHost {
             return true;
         }
         let worker = self.worker.as_ref().expect("a lent runtime has a worker");
-        self.ended = worker.returned.take();
-        // A worker's panic aborts it, so its tick never comes back.
-        #[cfg(all(
-            feature = "wasm-threads",
-            target_arch = "wasm32",
-            target_os = "unknown"
-        ))]
-        if self.ended.is_none() {
-            crate::web::sim_worker::raise_worker_panic();
-        }
+        self.ended = worker.try_return();
         self.ended.is_some()
     }
 
@@ -383,14 +396,11 @@ impl SimHost {
         let _ = self.frame();
         if world
             && self.presentation.is_none()
-            && let (Some(frame), Some(runtime)) = (self.frame.get(), self.runtime.as_mut())
+            && let Some(runtime) = self.runtime.as_mut()
         {
             let viewer = runtime.simulation.session().current_house();
             let reuse = self.spare.take();
             let started = Instant::now();
-            // Box selection (AddSelectable 0x006D9EF0) can ask for the order
-            // before drawing. Sort while the Ground objects are still attached.
-            frame.display_order(&runtime.simulation);
             self.presentation = Some(Box::new(runtime.presentation_copy(viewer, reuse)));
             let mut costs = self.snapshot_costs.get();
             costs.copy += started.elapsed();
@@ -533,8 +543,7 @@ impl SimHost {
 /// in `kept`, which the draws beside a lent tick read (docs/sim-thread.md).
 /// Each one is also asked before a tick leaves
 /// (`cursor::answer_kept_questions`), so a kept answer is one tick old at
-/// most even when every frame is lent. `kept` is a cell because the draws
-/// that ask hold the app state through `&`.
+/// most even when every frame is lent.
 pub(crate) fn home_answer<T: Clone>(
     host: &SimHost,
     kept: &std::cell::RefCell<T>,
@@ -645,6 +654,30 @@ impl SimWorker {
         }
     }
 
+    fn try_return(&self) -> Option<Returned> {
+        // A worker that stopped after returning the tick still delivered it:
+        // its result wins. A tick that never comes back, with a failure
+        // recorded, is a lost world, and the launch ends there.
+        #[cfg(all(
+            feature = "wasm-threads",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        ))]
+        let failure = crate::web::sim_worker::worker_failure();
+        let returned = self.returned.take();
+        #[cfg(all(
+            feature = "wasm-threads",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        ))]
+        if returned.is_none()
+            && let Some(detail) = failure
+        {
+            crate::web::sim_worker::raise_worker_panic(detail);
+        }
+        returned
+    }
+
     /// Wait for the lent runtime to come back.
     fn wait(&self) -> Returned {
         // A wait on another thread traps on the browser's main thread, so
@@ -655,10 +688,9 @@ impl SimWorker {
             target_os = "unknown"
         ))]
         loop {
-            if let Some(returned) = self.returned.take() {
+            if let Some(returned) = self.try_return() {
                 return returned;
             }
-            crate::web::sim_worker::raise_worker_panic();
             std::hint::spin_loop();
         }
         #[cfg(not(all(
