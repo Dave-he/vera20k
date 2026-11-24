@@ -51,6 +51,12 @@ pub(super) fn apply(
                 return; // Unsupported raw slope, not an invented fallback height.
             };
             ground.wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS)
+        let z = if let Some(level) = collapse.corrected_deck_level {
+            i32::from(level) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+        } else {
+            let point = DriveCoord { x, y, z: 0 };
+            let ground = crate::sim::movement::ground_pose::query_ground_height(&cells, point);
+            ground.wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS)
         };
         (selected, DriveCoord { x, y, z })
     };
