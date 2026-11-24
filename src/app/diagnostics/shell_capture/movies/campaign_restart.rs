@@ -390,7 +390,7 @@ impl RestartCapture {
                     .name(rules.movies().find_index(name))
                     .map(|name| WinMovieCheck {
                         name: name.to_owned(),
-                        skip_score: state.match_state.map_basic.skip_score.unwrap_or(false),
+                        skip_score: state.match_state.map_basic.skips_score(),
                         first_frame: None,
                         last_movie_frame: None,
                         returned_frame: None,
@@ -492,7 +492,7 @@ impl RestartCapture {
             "the 0xF2 tab did not open the restate briefing"
         );
         // ALL01UMD.MAP's MISSIONMD Briefing key.
-        let expected = state.csf_text("Brief:ALL01md");
+        let expected = crate::app::frontend::shell_pass::resolve_csf(state, "Brief:ALL01md");
         ensure!(
             presentation.restate_text == expected,
             "the restate briefing did not resolve Brief:ALL01md"
@@ -623,7 +623,7 @@ impl RestartCapture {
             }
             Step::Settling(_) | Step::Done => {}
             Step::AwaitObjective => {
-                let expected = state.csf_label("MISSION:Sov2Obj2", "MISSION:Sov2Obj2");
+                let expected = App::csf_label(state, "MISSION:Sov2Obj2", "MISSION:Sov2Obj2");
                 let row = state
                     .match_state
                     .match_presentation
@@ -795,18 +795,20 @@ impl RestartCapture {
                         crate::app::frontend::state::ShellMessageBoxPurpose::CampaignVictory(_)
                     )
                 {
-                    let expected = state.csf_text("MSG:UnableMapSelect");
+                    let expected =
+                        crate::app::frontend::shell_pass::resolve_csf(state, "MSG:UnableMapSelect");
                     ensure!(
-                        message.shell_box.body == expected,
+                        message.labels.title == expected,
                         "MapSelect notice has wrong text"
                     );
                     ensure!(
-                        message.shell_box.buttons.len() == 1,
+                        message.labels.kind() == crate::ui::shell::modal::ModalKind::BodyOk
+                            && message.labels.cancel.is_empty(),
                         "MapSelect notice is not one button"
                     );
                     ensure!(
                         state.frontend.shell_controller.top_id()
-                            == Some(crate::ui::shell::descriptor::DialogResourceId(0xCE)),
+                            == Some(crate::ui::shell::descriptor::DialogId(0xCE)),
                         "MapSelect notice has wrong controller template"
                     );
                     ensure!(
@@ -822,8 +824,8 @@ impl RestartCapture {
                             == Some(i64::from(state.audio.theme.current_song())),
                         "MapSelect notice queued the shell INTRO"
                     );
-                    receipt["body"] = json!(message.shell_box.body);
-                    receipt["confirm"] = json!(message.shell_box.buttons[0].caption);
+                    receipt["body"] = json!(message.labels.title);
+                    receipt["confirm"] = json!(message.labels.confirm);
                     receipt["dialog"] = json!(0xCE);
                     receipt["initial_save_pending_before"] = json!(false);
                     route.push(json!({"frame":frame,"action":"MapSelect failure notice shown","dialog":0xCE}));
@@ -846,18 +848,18 @@ impl RestartCapture {
                             "Escape did not acknowledge the notice"
                         );
                     } else {
-                        let layout = crate::ui::shell::modal::menu_message_box(
-                            1,
+                        let layout = crate::ui::shell::modal::body_ok_layout(
                             state.render_width() as i32,
                             state.render_height() as i32,
                         );
-                        set_window_pointer_to_rect_center(state, layout.button(0));
-                        App::handle_shell_message_box_mouse(state, true);
+                        set_window_pointer_to_rect_center(state, layout.ok);
+                        App::handle_shell_message_box_mouse_down(state);
                         ensure!(
-                            box_pressed(state) == Some(crate::ui::shell::modal::control::OK),
+                            state.frontend.shell_controller.pressed()
+                                == Some(crate::ui::shell::modal::control::OK),
                             "MapSelect OK press missed"
                         );
-                        App::handle_shell_message_box_mouse(state, false);
+                        App::handle_shell_message_box_mouse_up(state);
                     }
                     ensure!(
                         state.frontend.shell_message_box.is_none(),
@@ -956,18 +958,17 @@ impl RestartCapture {
                         self.step = Step::AwaitShellReturn;
                     } else {
                         let answer_no = self.target == RestartTarget::DefeatReturned;
-                        let layout = crate::ui::shell::modal::menu_message_box(
-                            2,
+                        let layout = crate::ui::shell::modal::quit_confirm_layout(
                             state.renderer.gpu.config.width as i32,
                             state.renderer.gpu.config.height as i32,
                         );
                         let point = set_window_pointer_to_rect_center(
                             state,
-                            layout.button(usize::from(answer_no)),
+                            if answer_no { layout.cancel } else { layout.ok },
                         );
-                        App::handle_shell_message_box_mouse(state, true);
+                        App::handle_shell_message_box_mouse_down(state);
                         ensure!(
-                            box_pressed(state)
+                            state.frontend.shell_controller.pressed()
                                 == Some(if answer_no {
                                     crate::ui::shell::modal::control::CANCEL
                                 } else {
@@ -985,7 +986,7 @@ impl RestartCapture {
             }
             Step::ReplayPressed => {
                 self.check_retained_battle_theme(state)?;
-                App::handle_shell_message_box_mouse(state, false);
+                App::handle_shell_message_box_mouse_up(state);
                 ensure!(
                     state.frontend.shell_message_box.is_none(),
                     "physical replay answer release did not answer the box"
@@ -1248,10 +1249,4 @@ impl RestartCapture {
             "objective_observations": self.objective_observations, "opening_view":self.opening_view,
             "map_select_failure":self.map_select_failure,"win_movie":self.win_movie})
     }
-}
-
-/// The message box control the shared controller holds captured.
-fn box_pressed(state: &AppState) -> Option<u16> {
-    let controller = &state.frontend.shell_controller;
-    crate::ui::shell::menu_page::pressed_id(controller, controller.top_id()?)
 }
