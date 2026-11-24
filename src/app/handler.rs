@@ -124,7 +124,7 @@ impl App {
         state.match_state.input.tactical_mouse.reset_on_focus_loss();
         state.match_state.input.selection_state.cancel_drag();
         // VERA right-click orders: a double-click cannot span a focus change.
-        state.match_state.input.last_selection_click = None;
+        state.match_state.input.clear_tactical_selection_chain();
         // VERA formation line: a line being drawn goes with the band box.
         state.match_state.input.formation_line.cancel();
         state.match_state.input.cancel_minimap_press();
@@ -830,6 +830,628 @@ impl App {
             ScreenPage::LoadSavedGame => {
                 if pressed {
                     Self::handle_load_saved_game_key(state, Some(code), event.text.as_deref());
+                }
+                return;
+            }
+            ScreenPage::InGameShell(InGameMenuState::SavedGame(_)) => {
+                if pressed {
+                    Self::saved_game_key(state, Some(code), event.text.as_deref());
+                }
+                return;
+            }
+            // 0x005D36A0: IDOK and IDCANCEL both answer result 1.
+            _ if in_game && menu == InGameMenuState::Surrender => {
+                if fresh_press && enter_or_escape {
+                    crate::app::input::surrender::key(state);
+                }
+                return;
+            }
+            // 0xCF's loop takes every key; Escape names nothing. A release
+            // still drops its held key: the loop's KeyboardClear
+            // (0x0077D861) leaves nothing latched.
+            _ if in_game && menu == InGameMenuState::Page => {
+                if pressed {
+                    crate::app::shell_wol::page::key_press(
+                        state,
+                        Some(code),
+                        event.text.as_deref(),
+                    );
+                } else {
+                    state.match_state.input.keys_held.remove(&code);
+                }
+                return;
+            }
+            // B8 has no IDOK/IDCANCEL close command. Neither has 0x73: its
+            // proc keys commands by GetDlgCtrlID(lParam) (0x006581A7), and
+            // Return 0x423 is owner-drawn, so Enter and Escape name no child
+            // it handles.
+            ScreenPage::InGameShell(
+                InGameMenuState::Sound
+                | InGameMenuState::Diplomacy
+                | InGameMenuState::MissionBriefing,
+            ) => return,
+            // B6 accepts default IDOK1 as Resume (4F1A59..4F1A65). Owner
+            // buttons reject focus through610CA0:6118BF..DE; their resource
+            // has no WS_TABSTOP. Do not invent a focused-button Return/Space
+            // route. IDCANCEL is ignored.
+            ScreenPage::InGameShell(InGameMenuState::AbortConfirm) => {
+                if fresh_press && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+                    crate::app::input::abort::activate(
+                        state,
+                        crate::ui::shell::abort::AbortButton::Resume,
+                    );
+                }
+                return;
+            }
+            _ => {}
+        }
+        // Shared pause still admits chat. The keyboard owner consumes chat
+        // first, then blocks gameplay hotkeys.
+        if !crate::app::input::hotkeys::input_admitted_while_paused(
+            locally_paused_at_event,
+            &event.logical_key,
+        ) || (screen == ScreenPage::Skirmish
+            && pressed
+            && !is_escape
+            && Self::handle_skirmish_shell_key_input(state, code, event.text.as_deref()))
+            || !in_game
+        {
+            return;
+        }
+        // An existing modal handles Escape before tactical input. World
+        // Escape goes through the bindings below; Options opens B5 only if
+        // selected, or as the native fallback.
+        if is_escape && Self::in_game_menu_owns_escape(state) {
+            return Self::route_in_game_menu_escape(state);
+        }
+        let unmodified = event.key_without_modifiers();
+        crate::app::input::keyboard::in_game_key_edge(
+            state,
+            crate::app::input::keyboard::InGameKeyEdge {
+                physical: code,
+                logical: &event.logical_key,
+                unmodified: &unmodified,
+                location: event.location,
+                state: event.state,
+                repeat: event.repeat,
+                text: event.text.as_deref(),
+            },
+            paused_at_event,
+        );
+    }
+
+    /// The wheel on the screen's page. ComboDropWin consumes no mouse-wheel
+    /// selection or scroll; the pages left out have no wheel route.
+    fn screen_wheel(state: &mut AppState, screen: ScreenPage, lines: f32) {
+        let chooser_open = state
+            .frontend
+            .skirmish_shell_state
+            .choose_map_modal
+            .is_some();
+        match screen {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            ScreenPage::MainMenu => {
+                crate::app::updater::notes::wheel(state, lines);
+            }
+            // Nothing under VERA's enlarged map preview takes it.
+            ScreenPage::NetworkSetup | ScreenPage::Skirmish
+                if crate::app::frontend::preview_zoom::wheel(state) => {}
+            ScreenPage::NetworkSetup if !chooser_open => {
+                crate::app::input::multiplayer_setup::wheel(state, lines);
+            }
+            ScreenPage::Mods => Self::handle_mods_wheel(state, lines),
+            ScreenPage::Skirmish => {
+                Self::handle_skirmish_shell_mouse_wheel(state, lines);
+            }
+            ScreenPage::InGameShell(_) | ScreenPage::Battlefield
+                if !state.match_state.paused()
+                    && !crate::app::input::campaign_input::is_locked(state) =>
+            {
+                if crate::app::presentation::super_timers::wheel(state, lines) {
+                    return;
+                }
+                // Optional player setting: over the battlefield the wheel
+                // changes the view distance tier, anchored on the tactical
+                // centre. Over the sidebar and the bottom strip it keeps
+                // gamemd's native SidebarUp/SidebarDown routing.
+                if state.persistence.options_profile.mouse_wheel_zoom
+                    && crate::app::input::camera::cursor_over_battlefield(state)
+                {
+                    crate::app::input::camera::cycle_view_distance(state, lines);
+                } else if let Some(action) = dispatch::wheel_notch(lines) {
+                    // Every wheel notch scrolls the active build strip by
+                    // one row. gamemd routes the wheel message straight to
+                    // the SidebarUp / SidebarDown commands and has no world
+                    // zoom.
+                    dispatch::sidebar_scroll_command(state, action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The timers of the page the shell route shows; the next wake.
+    fn poll_route_page(state: &mut AppState) -> Option<Instant> {
+        match crate::app::input::precedence::route_page(state) {
+            ScreenPage::MovieList | ScreenPage::Mods => Self::poll_family_list(state),
+            ScreenPage::Campaign => Self::poll_campaign(state),
+            ScreenPage::LoadSavedGame => {
+                Self::update_load_saved_game_scroll(state);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The screen page's pointer route: a move (`edge` `None`) or a button
+    /// edge. A page reading only the left button takes its moves as `None`
+    /// and its left edges as `Some(pressed)`.
+    fn screen_pointer(
+        state: &mut AppState,
+        screen: ScreenPage,
+        edge: Option<(MouseButton, winit::event::ElementState)>,
+    ) {
+        let down = edge.map(|(_, edge)| edge.is_pressed());
+        let left = edge.is_none_or(|(button, _)| button == MouseButton::Left);
+        let choose_map = state
+            .frontend
+            .skirmish_shell_state
+            .choose_map_modal
+            .is_some();
+        let skirmish = |state: &mut AppState| match down {
+            None => Self::handle_skirmish_shell_mouse_move(state),
+            Some(true) => Self::handle_skirmish_shell_mouse_down(state),
+            Some(false) => Self::handle_skirmish_shell_mouse_up(state),
+        };
+        match screen {
+            // Play_Movie reads and ignores mouse buttons; Show_Credits
+            // queues them as ordinary Keyboard entries.
+            ScreenPage::CreditsRoll if down.is_some() => Self::credits_roll_input(
+                state,
+                crate::app::frontend::credits_roll::CreditsInput::Other,
+            ),
+            ScreenPage::LanLobby => match edge {
+                None => crate::app::shell_lan::cursor_moved(state),
+                Some((button, edge)) => {
+                    crate::app::shell_lan::mouse(state, button, edge.is_pressed())
+                }
+            },
+            ScreenPage::NetworkSetup if choose_map => {
+                if left {
+                    skirmish(state);
+                }
+            }
+            ScreenPage::NetworkSetup => match edge {
+                None => crate::app::input::multiplayer_setup::cursor_moved(state),
+                Some((button, edge)) => {
+                    crate::app::input::multiplayer_setup::mouse(state, button, edge.is_pressed())
+                }
+            },
+            ScreenPage::MovieList if left => Self::handle_movie_list_mouse(state, down),
+            ScreenPage::Mods if left => Self::handle_mods_mouse(state, down),
+            ScreenPage::Campaign if left => match down {
+                None => Self::handle_campaign_mouse_move(state),
+                Some(true) => Self::handle_campaign_mouse_down(state),
+                Some(false) => Self::handle_campaign_mouse_up(state),
+            },
+            ScreenPage::LoadSavedGame if left => match down {
+                None => Self::handle_load_saved_game_mouse_move(state),
+                Some(pressed) => Self::handle_load_saved_game_mouse(state, pressed),
+            },
+            ScreenPage::Wol if left => match down {
+                None => Self::handle_wol_mouse_move(state),
+                Some(true) => Self::handle_wol_mouse_down(state),
+                Some(false) => Self::handle_wol_mouse_up(state),
+            },
+            ScreenPage::LauncherOptions if left => Self::handle_launcher_options_mouse(state, down),
+            // A retained main-menu dialog takes the click: the SHP
+            // quit-confirm modal hit-tests its OK/Cancel here.
+            _ if down.is_some() && state.main_menu_dialog_open() => {
+                if screen == ScreenPage::MainMenu
+                    && state.frontend.shell_message_box.is_some()
+                    && left
+                {
+                    Self::handle_shell_message_box_mouse(state, down == Some(true));
+                }
+            }
+            ScreenPage::CoopScore => match edge {
+                None => crate::app::input::coop_score::cursor_moved(state),
+                Some((button, edge)) => {
+                    crate::app::input::coop_score::mouse(state, button, edge.is_pressed())
+                }
+            },
+            ScreenPage::CampaignScore if left => Self::handle_campaign_score_mouse(state, down),
+            ScreenPage::Score if left => Self::handle_score_shell_mouse(state, down),
+            ScreenPage::Skirmish if left => skirmish(state),
+            ScreenPage::SinglePlayer if left => {
+                Self::handle_family_page_mouse(state, FamilyPage::SinglePlayer, down);
+            }
+            ScreenPage::MoviesAndCredits if left => {
+                Self::handle_family_page_mouse(state, FamilyPage::MoviesAndCredits, down);
+            }
+            // While the SHP quit-confirm modal owns the controller, the menu
+            // move handler must not re-activate 0xE2 and reset the gesture:
+            // the open box takes the move, and the update offer's change list
+            // follows it.
+            ScreenPage::MainMenu
+                if down.is_none() && state.frontend.shell_message_box.is_some() =>
+            {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                crate::app::updater::notes::cursor_moved(state);
+            }
+            ScreenPage::MainMenu if left => Self::handle_main_menu_shell_mouse(state, down),
+            ScreenPage::InGameShell(_) | ScreenPage::Battlefield => match edge {
+                None => dispatch::handle_cursor_moved_in_game(state),
+                Some((button, edge)) => dispatch::handle_mouse_input(state, button, edge),
+            },
+            _ => {}
+        }
+    }
+
+    /// Routes one window input to the layer `input::precedence` names, then
+    /// asks for one draw: the pages' input handlers ask for none of their
+    /// own. Pointer motion over a match waits for the redraw gate's limit.
+    fn route_input(state: &mut AppState, input: Input) {
+        Self::route_to_layer(state, input);
+        if !matches!(input, Input::Move) || state.frontend.screen != GameScreen::InGame {
+            state.platform.window.request_redraw();
+        }
+    }
+
+    fn route_to_layer(state: &mut AppState, input: Input) {
+        use crate::app::frontend::preview_zoom;
+        use crate::app::input::tooltips;
+        let layer = crate::app::input::precedence::input_layer(state);
+        // The blocking layers take every input first.
+        match (layer, input) {
+            (InputLayer::HouseOutcomeWait, Input::Key(event)) => {
+                return release_held_key(state, event);
+            }
+            (InputLayer::HouseOutcomeWait, Input::Button(_, edge)) => {
+                if !edge.is_pressed() {
+                    Self::release_in_game_pointer_state(state);
+                }
+                return;
+            }
+            (InputLayer::HouseOutcomeWait, _) => return,
+            (InputLayer::Page(ModalPage::NetworkFailure), input) => {
+                use crate::app::match_runtime::network_failure;
+                match input {
+                    Input::Key(event) => network_failure::key(state, event),
+                    Input::Move => network_failure::cursor_moved(state),
+                    Input::Button(button, edge) => {
+                        network_failure::mouse(state, button, edge.is_pressed())
+                    }
+                    Input::Wheel(_) => {}
+                }
+                return;
+            }
+            _ => {}
+        }
+        let zoom_page = matches!(
+            layer,
+            InputLayer::Screen(ScreenPage::NetworkSetup | ScreenPage::Skirmish)
+        );
+        match input {
+            Input::Key(event) if Self::window_key(state, event) => return,
+            // VERA's enlarged map preview is a modal over the page: nothing
+            // under it follows the pointer; only the cursor over it moves.
+            Input::Move if zoom_page && preview_zoom::pointer(state, None) => return,
+            // Shared tooltip service: every move restarts the show delay and
+            // hides a visible tip, and any button edge (middle too) kills a
+            // visible tip and its timer (study S1).
+            Input::Move => tooltips::on_mouse_move(state),
+            Input::Button(..) => tooltips::on_button_event(state),
+            Input::Key(_) | Input::Wheel(_) => {}
+        }
+        let screen = match layer {
+            InputLayer::Screen(screen) => screen,
+            // The wait loop pumps 0xEA without IsDialogMessage and polls no
+            // game keys while it is open (0x006497EC); its mouse route
+            // belongs to the in-game dispatch.
+            InputLayer::Page(ModalPage::NetworkWait) => {
+                match input {
+                    Input::Key(event) => release_held_key(state, event),
+                    Input::Move => crate::app::input::connection::cursor_moved(state),
+                    Input::Button(button, edge) => {
+                        dispatch::handle_mouse_input(state, button, edge)
+                    }
+                    Input::Wheel(_) => {}
+                }
+                return;
+            }
+            InputLayer::Page(ModalPage::Keyboard) => {
+                use crate::app::input::keyboard;
+                match input {
+                    Input::Key(event) => keyboard::key(state, event),
+                    Input::Move => keyboard::cursor_moved(state),
+                    Input::Button(button, edge) => {
+                        keyboard::mouse(state, button, edge.is_pressed())
+                    }
+                    Input::Wheel(lines) => keyboard::wheel(state, lines),
+                }
+                return;
+            }
+            // The open box takes the input; the update offer's change list
+            // follows the pointer and the wheel.
+            InputLayer::Page(ModalPage::ShellMessageBox) => {
+                match input {
+                    Input::Key(event) => {
+                        if let PhysicalKey::Code(code) = event.physical_key {
+                            Self::raise_shell_message_box(state);
+                            Self::handle_main_menu_dialog_key(
+                                state,
+                                code,
+                                event.state.is_pressed(),
+                                event.repeat,
+                            );
+                        }
+                    }
+                    Input::Move => {
+                        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                        crate::app::updater::notes::cursor_moved(state);
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                        super::shell_mod_import::cursor_moved(state);
+                        Self::shell_menu_pointer(state, None);
+                    }
+                    Input::Button(MouseButton::Left, edge) => {
+                        Self::raise_shell_message_box(state);
+                        // Add Mod's parts list takes its own presses.
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                        if super::shell_mod_import::pointer_button(state, edge.is_pressed()) {
+                            return;
+                        }
+                        Self::handle_shell_message_box_mouse(state, edge.is_pressed());
+                    }
+                    Input::Button(..) => {}
+                    Input::Wheel(_lines) => {
+                        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                        crate::app::updater::notes::wheel(state, _lines);
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                        super::shell_mod_import::wheel(state, _lines);
+                    }
+                }
+                return;
+            }
+            // A slide or the quit cascade takes no input; the status card
+            // took the shell error's.
+            InputLayer::ShellTransition
+            | InputLayer::HouseOutcomeWait
+            | InputLayer::Page(ModalPage::NetworkFailure | ModalPage::ShellError) => return,
+        };
+        match input {
+            Input::Key(event) => Self::screen_key(state, screen, event),
+            Input::Move => Self::screen_pointer(state, screen, None),
+            Input::Button(_, edge)
+                if zoom_page && preview_zoom::pointer(state, Some(edge.is_pressed())) => {}
+            Input::Button(button, edge) => {
+                Self::screen_pointer(state, screen, Some((button, edge)))
+            }
+            Input::Wheel(lines) => Self::screen_wheel(state, screen, lines),
+        }
+    }
+
+    /// The keys taken ahead of every page: the release that ends an
+    /// admitted planning gesture, and VERA's every-screen window keys. True
+    /// when the key was used.
+    fn window_key(state: &mut AppState, event: &KeyEvent) -> bool {
+        // Host delivery adaptation: dialogs may consume ordinary keys,
+        // but a release for an admitted planning gesture must still
+        // end that gesture. Opening a menu itself never commits it.
+        if !event.state.is_pressed()
+            && state.frontend.screen == GameScreen::InGame
+            && let PhysicalKey::Code(code) = event.physical_key
+            && state.match_state.input.planning.owns_key(code)
+        {
+            crate::app::input::planning_mode::key_edge(
+                state,
+                crate::app::input::hotkeys::HotkeyResolution::Unhandled,
+                code,
+                event.state,
+                event.repeat,
+            );
+            state.match_state.input.keys_held.remove(&code);
+            return true;
+        }
+        // VERA's every-screen keys, as the Keyboard page's VERA section
+        // binds them: Lock Cursor to Window (Ctrl+Alt+L), Full Screen
+        // (Alt+Enter) and Performance Stats (Ctrl+Alt+F) by default. Scroll
+        // Lock and, on macOS, the system's Ctrl+Cmd+F stay fixed
+        // extras ahead of the bindings. All are consumed before retail
+        // key dispatch, but a key the Keyboard page is capturing goes
+        // to the page.
+        let modifiers = state.platform.live_modifiers;
+        let fixed = match event.physical_key {
+            PhysicalKey::Code(KeyCode::ScrollLock) => Some(HotkeyCommand::LockCursor),
+            PhysicalKey::Code(KeyCode::KeyF)
+                if cfg!(target_os = "macos")
+                    && modifiers.control_key()
+                    && modifiers.super_key()
+                    && !modifiers.alt_key() =>
+            {
+                Some(HotkeyCommand::FullScreen)
+            }
+            _ => None,
+        };
+        let capturing = state
+            .frontend
+            .keyboard_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.capture_focused());
+        let window_command = fixed.or_else(|| {
+            if capturing {
+                return None;
+            }
+            let unmodified = event.key_without_modifiers();
+            let logical = crate::app::input::hotkeys::binding_logical_key(
+                &event.logical_key,
+                &unmodified,
+                event.location,
+            );
+            state.match_state.input.hotkey_bindings.window_command(
+                logical,
+                event.location,
+                modifiers,
+            )
+        });
+        // A capture keeps its fixed surface, and its Full Screen key
+        // goes on to the screen.
+        let Some(command) = window_command.filter(|command| {
+            *command != HotkeyCommand::FullScreen || state.platform.capture_client_size.is_none()
+        }) else {
+            return false;
+        };
+        if event.state.is_pressed() && !event.repeat {
+            dispatch::run_window_command(state, command);
+        }
+        true
+    }
+
+    /// A key on the screen's page, in the order the pages take keys.
+    fn screen_key(state: &mut AppState, screen: ScreenPage, event: &KeyEvent) {
+        let pressed = event.state.is_pressed();
+        let fresh_press = pressed && !event.repeat;
+        let zoom_page = matches!(screen, ScreenPage::NetworkSetup | ScreenPage::Skirmish);
+        let chooser_open = state
+            .frontend
+            .skirmish_shell_state
+            .choose_map_modal
+            .is_some();
+        if (zoom_page && crate::app::frontend::preview_zoom::key(state, event))
+            || Self::shell_menu_key(state, event, screen)
+        {
+            return;
+        }
+        match screen {
+            ScreenPage::CoopScore => return crate::app::input::coop_score::key(state, event),
+            ScreenPage::LanLobby => return crate::app::shell_lan::key(state, event),
+            // VERA: typing in Choose Map fills its search line.
+            _ if zoom_page && Self::choose_map_search_key(state, event) => return,
+            ScreenPage::NetworkSetup if !chooser_open => {
+                return crate::app::input::multiplayer_setup::key(state, event);
+            }
+            // ChooseMap's loop has no IsDialogMessage. Only the existing
+            // eject prompt consumes its default keys.
+            ScreenPage::NetworkSetup => {
+                if fresh_press
+                    && let PhysicalKey::Code(code) = event.physical_key
+                    && !Self::route_validation_modal_key(state, code)
+                    && matches!(
+                        code,
+                        KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter
+                    )
+                {
+                    Self::answer_choose_map_prompt_key(state, code != KeyCode::Escape);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if screen == ScreenPage::Skirmish {
+            // The seed browser, then VERA's Setups page, takes the keys
+            // over the page.
+            let shell = &state.frontend.skirmish_shell_state;
+            let game_options = shell.game_options.is_some();
+            let browser_key: Option<fn(&mut AppState, Option<KeyCode>, Option<&str>)> =
+                if shell.saved_seed_browser.is_some() {
+                    Some(Self::handle_saved_seed_browser_key)
+                } else if shell.setups_browser.is_some() {
+                    Some(Self::handle_skirmish_setups_key)
+                } else {
+                    None
+                };
+            if let Some(browser_key) = browser_key {
+                if pressed {
+                    let code = match event.physical_key {
+                        PhysicalKey::Code(code) => Some(code),
+                        _ => None,
+                    };
+                    browser_key(state, code, event.text.as_deref());
+                }
+                return;
+            }
+            // VERA's Game Options box takes the keys over the page; its
+            // OK takes Escape and Enter, as the room's does.
+            if game_options {
+                let key = match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => Some(vera20k_gui::Key::Escape),
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                        Some(vera20k_gui::Key::Enter)
+                    }
+                    _ => None,
+                };
+                if let Some(key) = key.filter(|_| fresh_press) {
+                    Self::skirmish_game_options_key(state, key);
+                }
+                return;
+            }
+        }
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return;
+        };
+        // ESC always reaches the handler when in-game (even when paused)
+        // so the player can toggle pause regardless of diagnostic GUI focus.
+        let is_escape = code == KeyCode::Escape && fresh_press;
+        let enter_or_escape = matches!(
+            code,
+            KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter
+        );
+        let in_game = state.frontend.screen == GameScreen::InGame;
+        let paused_at_event = in_game && state.match_state.paused();
+        let locally_paused_at_event = in_game && state.match_state.local_paused();
+        let modifiers = state.platform.live_modifiers;
+        // A shared pause must be resumable without a simulation tick,
+        // including while the local Options dialog is open.
+        if in_game
+            && code == KeyCode::Pause
+            && !(modifiers.shift_key()
+                || modifiers.control_key()
+                || modifiers.alt_key()
+                || modifiers.super_key())
+            && crate::app::input::pause_menu::multiplayer_control(state).is_some()
+        {
+            if fresh_press {
+                crate::app::input::pause_menu::toggle_multiplayer_pause(state);
+            }
+            return;
+        }
+        match screen {
+            ScreenPage::FullscreenMovie => return Self::fullscreen_movie_key(state, code, pressed),
+            ScreenPage::CreditsRoll => {
+                use crate::app::frontend::credits_roll::CreditsInput;
+                // Keyboard::Get() == 0x1B: a bare Escape press. Releases
+                // (0x800) and every other key are queued and ignored.
+                let bare =
+                    !(modifiers.shift_key() || modifiers.control_key() || modifiers.alt_key());
+                let input = if code == KeyCode::Escape && pressed && bare {
+                    CreditsInput::Escape
+                } else {
+                    CreditsInput::Other
+                };
+                return Self::credits_roll_input(state, input);
+            }
+            _ => {}
+        }
+        if Self::handle_main_menu_dialog_key(state, code, pressed, event.repeat)
+            || Self::handle_main_menu_typed_code_key(state, event)
+            || (screen == ScreenPage::Skirmish
+                && fresh_press
+                && (Self::route_validation_modal_key(state, code)
+                    || (enter_or_escape
+                        && Self::answer_choose_map_prompt_key(state, code != KeyCode::Escape))))
+        {
+            return;
+        }
+        let menu = state.match_state.match_presentation.in_game_menu;
+        match screen {
+            ScreenPage::Wol => {
+                return Self::handle_wol_key(state, Some(code), pressed, event.text.as_deref());
+            }
+            // The message box takes Enter/Escape; the page ignores
+            // IDOK/IDCANCEL (0x00558A30).
+            ScreenPage::LoadSavedGame => {
+                if pressed {
+                    Self::handle_load_saved_game_key(state, code);
                 }
                 return;
             }
