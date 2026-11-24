@@ -574,10 +574,14 @@ impl App {
                 }
             }
             Err(err) => {
+<<<<<<< HEAD
                 if let Some(modal) = Self::skirmish_validation_modal_for_error(
                     state.process_assets.csf.as_ref(),
                     &err,
                 ) {
+=======
+                if let Some(modal) = Self::skirmish_validation_modal_for_error(state, &err) {
+>>>>>>> pr/verax-data-switch
                     Self::show_skirmish_validation_modal(state, modal);
                     state.platform.window.request_redraw();
                 } else {
@@ -587,6 +591,7 @@ impl App {
         }
     }
 
+<<<<<<< HEAD
     fn skirmish_shell_label(
         csf: Option<&crate::assets::csf_file::CsfFile>,
         key: &str,
@@ -600,12 +605,27 @@ impl App {
         err: &crate::skirmish_launch::LaunchValidationError,
     ) -> Option<crate::ui::skirmish_shell::SkirmishValidationModalState> {
         let ok = Self::skirmish_shell_label(csf, "TXT_OK", "OK");
+=======
+    fn skirmish_shell_label(state: &AppState, key: &str, fallback: &str) -> String {
+        Self::csf_label(state, key, fallback)
+    }
+
+    fn skirmish_validation_modal_for_error(
+        state: &AppState,
+        err: &crate::skirmish_launch::LaunchValidationError,
+    ) -> Option<crate::ui::skirmish_shell::SkirmishValidationModalState> {
+        let ok = Self::skirmish_shell_label(state, "TXT_OK", "OK");
+>>>>>>> pr/verax-data-switch
         let message = match err {
             crate::skirmish_launch::LaunchValidationError::MapCapacityExceeded {
                 capacity, ..
             } => {
                 let template = Self::skirmish_shell_label(
+<<<<<<< HEAD
                     csf,
+=======
+                    state,
+>>>>>>> pr/verax-data-switch
                     "TXT_SCENARIO_TOO_SMALL",
                     "This map has a %d player max. The max includes human and computer players.",
                 );
@@ -613,14 +633,22 @@ impl App {
             }
             crate::skirmish_launch::LaunchValidationError::NoEnabledOpponent => {
                 Self::skirmish_shell_label(
+<<<<<<< HEAD
                     csf,
+=======
+                    state,
+>>>>>>> pr/verax-data-switch
                     "TXT_NEED_AT_LEAST_TWO_PLAYERS",
                     "You need at least two players to start the game!",
                 )
             }
             crate::skirmish_launch::LaunchValidationError::SameExplicitTeam { .. } => {
                 Self::skirmish_shell_label(
+<<<<<<< HEAD
                     csf,
+=======
+                    state,
+>>>>>>> pr/verax-data-switch
                     "TXT_CANNOT_ALLY",
                     "Must have more than one team to start a game!",
                 )
@@ -629,11 +657,14 @@ impl App {
             crate::skirmish_launch::LaunchValidationError::NoSelectedMap => {
                 crate::i18n::tr("VERA:NoMapsFound")
             }
+<<<<<<< HEAD
             // VERA: the mode roster comes from the game's MPModesMD.INI, which
             // may be missing or unusable; Start Game then says so.
             crate::skirmish_launch::LaunchValidationError::NoSelectedMode { .. } => {
                 crate::i18n::tr("VERA:NoModesFound")
             }
+=======
+>>>>>>> pr/verax-data-switch
             _ => return None,
         };
         Some(crate::ui::skirmish_shell::SkirmishValidationModalState::new(message, ok))
@@ -674,6 +705,7 @@ impl App {
             .skirmish_shell_state
             .pressed_owner_draw_button = None;
         crate::ui::skirmish_shell::clear_status_help_text(&mut state.frontend.skirmish_shell_state);
+<<<<<<< HEAD
         // VeraX: Skirmish rescans the game directory each time the chooser
         // opens, so a map copied after launch appears without a restart. A
         // network lobby keeps its launch snapshot, because the map list is
@@ -684,6 +716,18 @@ impl App {
         } else {
             Self::reload_skirmish_catalog(state, current_record_index)
         };
+=======
+        // VeraX: the game's data turns the Skirmish map hot reload on, so a
+        // map copied after launch appears without a restart. A network lobby
+        // keeps its launch snapshot, because the map list is local and peers
+        // must still compare the same catalog.
+        let current_record_index =
+            if Self::verax_map_reload(state.rules(), state.frontend.shell_route.network_setup()) {
+                Self::reload_skirmish_catalog(state, current_record_index)
+            } else {
+                current_record_index
+            };
+>>>>>>> pr/verax-data-switch
         let layout = Self::skirmish_choose_map_layout(state);
         state.frontend.skirmish_shell_state.choose_map_modal =
             Some(crate::ui::skirmish_shell::ChooseMapModalState::open(
@@ -749,6 +793,18 @@ impl App {
         }
     }
 
+    /// Whether the Skirmish chooser rescans the game directory: VeraX plays
+    /// in this game, which the game's own data decides (the per-game switch,
+    /// `rules::verax_switch`), and the chooser is the local one. A network
+    /// lobby keeps its launch snapshot, because the map list is local and
+    /// every peer must still compare the same catalog.
+    fn verax_map_reload(
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+        network_setup: bool,
+    ) -> bool {
+        !network_setup && rules.is_some_and(|rules| rules.verax())
+    }
+
     /// VeraX map hot reload: re-run the retail Choose Map scan over the game
     /// directory and replace the catalog.
     ///
@@ -756,7 +812,6 @@ impl App {
     /// skips names the manager already knows, so rescanning the same
     /// process-sticky manager neither duplicates archives nor loses its CRC
     /// cache. An empty or failed scan keeps the launch list.
-    #[cfg(feature = "verax")]
     fn reload_skirmish_catalog(
         state: &mut AppState,
         current_record_index: Option<usize>,
@@ -790,7 +845,6 @@ impl App {
     /// One Choose Map scan through the process manager. `None` leaves the
     /// caller's catalog untouched: no Skirmish scenarios or an unreadable
     /// directory is a failed reload, not an empty map list.
-    #[cfg(feature = "verax")]
     fn scan_skirmish_records(
         ra2_dir: &std::path::Path,
         assets: &mut crate::assets::asset_manager::AssetManager,
@@ -814,7 +868,6 @@ impl App {
     /// Keep the selected map across a rescan by file name. A removed map falls
     /// back to the nearest surviving index; a network list or a still-valid
     /// index is unchanged.
-    #[cfg(feature = "verax")]
     fn remap_record_index(
         selected_file: Option<&str>,
         previous: Option<usize>,
@@ -2072,7 +2125,6 @@ mod tests {
 
     /// A loose map the chooser lists: the retail `.yrm` branch reads
     /// `[Basic] Name=` from the file itself.
-    #[cfg(feature = "verax")]
     fn write_loose_map(dir: &std::path::Path, file_name: &str, display_name: &str) {
         std::fs::write(
             dir.join(file_name),
@@ -2081,7 +2133,26 @@ mod tests {
         .expect("write loose map");
     }
 
-    #[cfg(feature = "verax")]
+    /// The Skirmish map hot reload follows the game's own data, not the
+    /// build: a retail ruleset leaves it off, and a ruleset holding VeraX's
+    /// own key turns it on.
+    #[test]
+    fn the_map_reload_follows_the_games_own_data() {
+        use crate::rules::ini_parser::IniFile;
+        use crate::rules::ruleset::RuleSet;
+
+        let rules = |ini: &str| RuleSet::from_ini(&IniFile::from_str(ini)).expect("a ruleset");
+        let retail = rules("[General]\nBuildSpeed=.7\n");
+        let verax = rules("[VeraX]\nEnabled=1\n");
+        assert!(!App::verax_map_reload(Some(&retail), false));
+        assert!(App::verax_map_reload(Some(&verax), false));
+        assert!(
+            !App::verax_map_reload(Some(&verax), true),
+            "a network lobby keeps its launch snapshot"
+        );
+        assert!(!App::verax_map_reload(None, false));
+    }
+
     fn synthetic_record(file_name: &str) -> crate::map::skirmish_scenarios::SkirmishScenarioRecord {
         let ini =
             crate::rules::ini_parser::IniFile::from_str(&format!("[Basic]\nName={file_name}\n"));
@@ -2096,7 +2167,6 @@ mod tests {
     /// VeraX map hot reload: the app rescans the same process manager when the
     /// chooser opens, so a map copied after launch must appear without a
     /// restart and without duplicating the rows already listed.
-    #[cfg(feature = "verax")]
     #[test]
     fn rescan_lists_a_map_copied_after_launch_without_duplicating_rows() {
         use crate::assets::asset_manager::test_support::audio_test_install;
@@ -2140,7 +2210,6 @@ mod tests {
 
     /// The chooser's selection is a list index; the rescan may move it, so the
     /// selected file name must win over the stale index.
-    #[cfg(feature = "verax")]
     #[test]
     fn selection_follows_the_file_not_the_stale_index() {
         let records = [
