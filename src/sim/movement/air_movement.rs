@@ -233,6 +233,13 @@ pub fn object_height_in_query(
     match cells.and_then(|cells| super::ground_pose::query_surface_z(cells, coord, on_bridge).ok())
     {
         Some(surface) => coord.z.wrapping_sub(surface),
+=======
+    match cells {
+        Some(cells) => {
+            coord.z
+                .wrapping_sub(super::ground_pose::query_surface_z(cells, coord, on_bridge))
+        }
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_xqn14_d/theirs
         None => super::ground_pose::height_at_z(coord.z, 0, on_bridge),
     }
 }
