@@ -26,6 +26,10 @@ path = "bin/parity-digest.rs"
 name = "sim-bench"
 path = "bin/sim-bench.rs"
 
+name = "ai-eval"
+path = "bin/ai-eval.rs"
+name = "ai-train"
+path = "bin/ai-train.rs"
 # The saved-game layout id the browser build compiles in (tools/wasm/build.py).
 [[bin]]
 name = "snapshot-layout"
