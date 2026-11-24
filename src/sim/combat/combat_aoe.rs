@@ -333,8 +333,7 @@ fn air_impact_from_layer_z(
     let ground_z = crate::sim::movement::ground_pose::query_ground_height(
         &cells,
         impact.world_point(impact_rx, impact_ry),
-    )
-    .ok()?;
+    );
     let level_delta = impact_z.wrapping_sub(i32::from(level as i8));
     impact.z_leptons = ground_z.wrapping_add(level_delta.wrapping_mul(LEPTONS_PER_LEVEL as i32));
     Some(impact)
@@ -1085,19 +1084,9 @@ fn select_object_damage_layer(
             &cells,
             impact.world_point(impact_rx, impact_ry),
         )
-        .expect("AreaDamage floor requires a supported native Cell slope")
     } else {
         0 // Unread by the topology selector on the non-bridge arm.
     };
-    if let Some(deck) = crate::sim::movement::ground_pose::corrected_deck_z(terrain, cell) {
-        // Retain 0x0048955E's strict halfway split, using the actual clearance.
-        let midpoint = floor + (deck - floor) / 2;
-        return if impact.z_leptons > midpoint {
-            ListLayer::Bridge
-        } else {
-            ListLayer::Ground
-        };
-    }
     view.aoe_object_layer(impact.z_leptons, floor)
 }
 
@@ -1110,43 +1099,28 @@ fn impact_is_above_ground(
     rules: &RuleSet,
 ) -> bool {
     let cells = NativeCellQuery::canonical(terrain);
-    let Ok(floor) = crate::sim::movement::ground_pose::query_ground_height(
+    let floor = crate::sim::movement::ground_pose::query_ground_height(
         &cells,
         impact.world_point(impact_rx, impact_ry),
-    ) else {
-        return false;
-    };
+    );
     // Ares DamageArea_DamageAir (100533A0, hook 0x4893BA): the height above
     // the floor must exceed DamageAirThreshold (default 0, the native
     // `floor < Z`); with `[General] DamageAirConsiderBridges=yes` a bridge
-    // cell (flag 0x100) measures from its live deck once reached.
+    // cell (flag 0x100) measures from its 416-lepton deck once reached.
     if rules.ares()
         && let Some(combat) = warhead.ares_combat()
     {
-        use crate::map::cell_index::NativeCellIdentity;
-        use crate::sim::movement::ground_pose::corrected_deck_z;
-        use crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS;
-
+        const BRIDGE_HEIGHT_LEPTONS: i32 = 416;
         let mut height = impact.z_leptons.wrapping_sub(floor);
-        if rules.ares_warhead_globals().damage_air_consider_bridges() {
-            let coord = (impact_rx as i16, impact_ry as i16);
-            // Below the native threshold only a fixed real deck can change
-            // the result. Preserve the original conditional Dummy lookup.
-            let deck = if height >= BRIDGE_DECK_HEIGHT_LEPTONS {
-                let cell = cells.lookup(coord);
-                (cells.flags(cell) & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0)
-                    .then(|| crate::sim::movement::ground_pose::deck_surface_z(&cells, cell, floor))
-            } else {
-                terrain
-                    .native_fixed_cell_index(coord.0, coord.1)
-                    .and_then(|index| corrected_deck_z(terrain, NativeCellIdentity::Real(index)))
-            };
-            if let Some(deck) = deck {
-                let above_deck = impact.z_leptons.wrapping_sub(deck);
-                if above_deck >= 0 {
-                    height = above_deck;
-                }
-            }
+        if height >= BRIDGE_HEIGHT_LEPTONS
+            && rules.ares_warhead_globals().damage_air_consider_bridges()
+            && CellBridgeView::from_query(
+                &cells,
+                cells.lookup((impact_rx as i16, impact_ry as i16)),
+            )
+            .is_bridge_cell()
+        {
+            height -= BRIDGE_HEIGHT_LEPTONS;
         }
         return height > combat.damage_air_threshold();
     }
@@ -1296,7 +1270,7 @@ fn push_entity_aoe_damage(
             .wrapping_add(CELL_CENTER_LEPTON.to_num::<i32>());
         let z = terrain
             .and_then(|terrain| terrain.cell(scan_rx, scan_ry))
-            .and_then(|cell| ground_height_leptons(cell.level, cell.slope_type, x, y).ok())
+            .map(|cell| ground_height_leptons_clamped(cell.level, cell.slope_type, x, y))
             .unwrap_or_else(|| {
                 i32::from(entity.position.z()).wrapping_mul(LEPTONS_PER_LEVEL as i32)
             });

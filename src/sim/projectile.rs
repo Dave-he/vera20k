@@ -235,40 +235,24 @@ pub(crate) fn cell_target_coord(
     rx: u16,
     ry: u16,
 ) -> ProjectileCoord {
-    let cell = crate::sim::cell_rect::get_cellclass_fallback(terrain, i32::from(rx), i32::from(ry));
-    cell_ref_target_coord(terrain, &cell)
+    cell_ref_target_coord(&crate::sim::cell_rect::get_cellclass_fallback(
+        terrain,
+        i32::from(rx),
+        i32::from(ry),
+    ))
 }
 
-/// CellClass virtual +0x58 @ 0x00486890 of a cell already looked up.
-/// Its structural bit selects the deck, with the native +416 rise as fallback.
-pub(crate) fn cell_ref_target_coord(
-    terrain: Option<&ResolvedTerrainGrid>,
-    cell: &crate::sim::cell_rect::CellRef<'_>,
-) -> ProjectileCoord {
+/// CellClass virtual +0x58 of a cell already looked up: its +0x48 ground
+/// coordinate plus 416 leptons iff its own structural bit is live.
+pub(crate) fn cell_ref_target_coord(cell: &crate::sim::cell_rect::CellRef<'_>) -> ProjectileCoord {
     let ground = cell.get_coords();
     let mut coord = ProjectileCoord::new(ground.x, ground.y, ground.z);
-    if is_structural_bridge_cell(cell) {
-        coord.z = fixed_deck_z_for_cell_ref(terrain, cell)
-            .unwrap_or_else(|| crate::sim::movement::ground_pose::z_at_height(ground.z, 0, true));
+    if cell.bridge_flags_0x1180() & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0 {
+        coord.z = coord
+            .z
+            .wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS);
     }
     coord
-}
-
-/// Resolve a retained real CellClass's deck without making another Map
-/// lookup. The shared Dummy may have the same XY as a real cell.
-pub(crate) fn fixed_deck_z_for_cell_ref(
-    terrain: Option<&ResolvedTerrainGrid>,
-    cell: &crate::sim::cell_rect::CellRef<'_>,
-) -> Option<i32> {
-    let crate::sim::cell_rect::CellRef::Real(cell) = cell else {
-        return None;
-    };
-    let terrain = terrain?;
-    let index = terrain.native_fixed_cell_index(cell.rx as i16, cell.ry as i16)?;
-    crate::sim::movement::ground_pose::corrected_deck_z(
-        terrain,
-        crate::map::cell_index::NativeCellIdentity::Real(index),
-    )
 }
 
 /// The shared fallback CellClass's +0x48 coordinate. Read the retained dummy
@@ -285,12 +269,9 @@ pub(crate) fn dummy_cell_ground_coord(dummy: &SharedCellDummy) -> ProjectileCoor
 /// shared fallback CellClass. Unlike a stable allocated cell, every later miss
 /// can change the coordinate observed through this retained identity.
 pub(crate) fn dummy_cell_target_coord(dummy: &SharedCellDummy) -> ProjectileCoord {
-    cell_ref_target_coord(
-        None,
-        &crate::sim::cell_rect::CellRef::Dummy {
-            cell: dummy.clone(),
-        },
-    )
+    cell_ref_target_coord(&crate::sim::cell_rect::CellRef::Dummy {
+        cell: dummy.clone(),
+    })
 }
 
 /// The original target retained by a projectile after weapon fire.
@@ -2866,43 +2847,14 @@ pub(crate) fn projectile_ground_z(
     } else {
         shared_cell_dummy.stamp_coord(coord.x / 256, coord.y / 256);
         let snapshot = shared_cell_dummy.snapshot();
-        crate::util::lepton::ground_height_leptons(
+        crate::util::lepton::ground_height_leptons_clamped(
             snapshot.level as u8,
             snapshot.slope_type,
             coord.x,
             coord.y,
         )
-        .map_err(|error| format!("{error:?}"))
     };
-    ground.expect("projectile ground probe requires a supported CellClass slope")
-}
-
-/// Object::GetHeight (0x005F5F40) and SetHeight (0x005F5FA0) use the bullet's
-/// retained OnBridge byte to select the surface. Mapless probes retain the
-/// same dummy as the ground-only query.
-pub(crate) fn projectile_surface_z(
-    terrain: Option<&ResolvedTerrainGrid>,
-    shared_cell_dummy: &SharedCellDummy,
-    coord: ProjectileCoord,
-    on_bridge: bool,
-) -> i32 {
-    if on_bridge && let Some(terrain) = terrain {
-        return crate::sim::movement::ground_pose::query_surface_z(
-            &crate::map::resolved_terrain::NativeCellQuery::canonical(terrain),
-            crate::sim::components::DriveCoord {
-                x: coord.x,
-                y: coord.y,
-                z: coord.z,
-            },
-            true,
-        )
-        .expect("projectile surface probe requires a supported CellClass slope");
-    }
-    crate::sim::movement::ground_pose::z_at_height(
-        projectile_ground_z(terrain, shared_cell_dummy, coord),
-        0,
-        on_bridge,
-    )
+    ground
 }
 
 /// BulletType virtual +6C @ 0x0046C4F0, called by ObjectUnlimbo5F4F88
@@ -3198,50 +3150,46 @@ pub(crate) fn projectile_velocity_magnitude_double(
     f64::from(f32::from_bits(bits.bits()))
 }
 
-pub(crate) fn projectile_cell_at<'a>(
-    terrain: Option<&'a ResolvedTerrainGrid>,
+/// Vertical AI 467371..4673C2 queries candidate floor first, then candidate
+/// Cell, then old Cell only if needed. The floor always belongs to candidate.
+fn structural_bridge_at(
+    terrain: Option<&ResolvedTerrainGrid>,
     shared_cell_dummy: &SharedCellDummy,
     coord: ProjectileCoord,
-) -> crate::sim::cell_rect::CellRef<'a> {
+) -> bool {
     use crate::sim::cell_rect::{CellRef, get_cellclass_fallback_leptons};
-    if terrain.is_some() {
+    let cell = if terrain.is_some() {
         get_cellclass_fallback_leptons(terrain, coord.x, coord.y)
     } else {
         shared_cell_dummy.stamp_coord(coord.x / 256, coord.y / 256);
         CellRef::Dummy {
             cell: shared_cell_dummy.clone(),
         }
-    }
-}
-
-pub(crate) fn is_structural_bridge_cell(cell: &crate::sim::cell_rect::CellRef<'_>) -> bool {
+    };
     cell.bridge_flags_0x1180() & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0
 }
 
-/// Vertical AI 467371..4673C2 queries candidate floor first, then candidate
-/// Cell, then old Cell only if needed. The native fallback always uses the
-/// candidate's ground, even when the old cell supplies the structural bit.
 fn bridge_surface_z(
     terrain: Option<&ResolvedTerrainGrid>,
     shared_cell_dummy: &SharedCellDummy,
     previous: ProjectileCoord,
     candidate: ProjectileCoord,
 ) -> Option<i32> {
+    use crate::sim::cell_rect::{CellRef, get_cellclass_fallback_leptons};
     let floor = projectile_ground_z(terrain, shared_cell_dummy, candidate);
-    let cell = projectile_cell_at(terrain, shared_cell_dummy, candidate);
-    let bridge = if is_structural_bridge_cell(&cell) {
-        cell
-    } else {
-        let previous = projectile_cell_at(terrain, shared_cell_dummy, previous);
-        if !is_structural_bridge_cell(&previous) {
-            return None;
-        }
-        previous
+    let structural = |coord: ProjectileCoord| -> bool {
+        let cell = if terrain.is_some() {
+            get_cellclass_fallback_leptons(terrain, coord.x, coord.y)
+        } else {
+            shared_cell_dummy.stamp_coord(coord.x / 256, coord.y / 256);
+            CellRef::Dummy {
+                cell: shared_cell_dummy.clone(),
+            }
+        };
+        cell.bridge_flags_0x1180() & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL != 0
     };
-    Some(
-        fixed_deck_z_for_cell_ref(terrain, &bridge)
-            .unwrap_or_else(|| crate::sim::movement::ground_pose::z_at_height(floor, 0, true)),
-    )
+    (structural(candidate) || structural(previous))
+        .then(|| floor.wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS))
 }
 
 /// YR `BulletClass_GetAnimFrame` @ 0x00468000; `frame` is the frame counter
@@ -3322,9 +3270,11 @@ fn raise_to_ground(
     shared_cell_dummy: &SharedCellDummy,
     on_bridge: bool,
 ) -> ProjectileCoord {
-    let surface = projectile_surface_z(terrain, shared_cell_dummy, location, on_bridge);
-    if location.z.wrapping_sub(surface) < 0 {
-        location.z = projectile_surface_z(terrain, shared_cell_dummy, location, on_bridge);
+    use crate::sim::movement::ground_pose::{height_at_z, z_at_height};
+    let floor = projectile_ground_z(terrain, shared_cell_dummy, location);
+    if height_at_z(location.z, floor, on_bridge) < 0 {
+        let floor = projectile_ground_z(terrain, shared_cell_dummy, location);
+        location.z = z_at_height(floor, 0, on_bridge);
     }
     location
 }
@@ -3406,6 +3356,117 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// A slope byte past the native 21-record table reaches a cell only from a
+    /// source the map build does not clamp: the map build stores a tile's ramp
+    /// byte above 20 as flat ground and the saved Cell restore rejects one, so
+    /// such a byte is a cell's own value from somewhere else.
+    ///
+    /// The projectile's ground probe reads that cell as flat ground at the
+    /// cell's own level instead of panicking, in the mapped and the mapless
+    /// path alike.
+    #[test]
+    fn an_unsupported_slope_byte_reads_flat_ground_instead_of_panicking() {
+        let mut terrain = flat_32_by_32();
+        {
+            let cell = &mut terrain.cells_mut_for_test()[10 * 32 + 10];
+            cell.level = 2;
+            cell.slope_type = 21;
+        }
+        let dummy = terrain.shared_cell_dummy();
+        let world_x = 10 * 256 + 128;
+        let world_y = 10 * 256 + 128;
+
+        assert_eq!(
+            projectile_ground_z(
+                Some(&terrain),
+                &dummy,
+                ProjectileCoord::new(world_x, world_y, 0)
+            ),
+            208,
+            "flat ground at the cell's own level",
+        );
+
+        // A cell past the map edge is the shared fallback cell, whose own flat
+        // level 0 answers the probe.
+        assert_eq!(
+            projectile_ground_z(
+                Some(&terrain),
+                &dummy,
+                ProjectileCoord::new(40 * 256 + 128, 40 * 256 + 128, 0)
+            ),
+            0,
+        );
+
+        // The mapless path stamps and reads the shared dummy: a slope byte
+        // past the table is flat ground there too.
+        dummy.set_level_slope(2, 21);
+        assert_eq!(
+            projectile_ground_z(None, &dummy, ProjectileCoord::new(world_x, world_y, 0)),
+            208,
+        );
+    }
+
+    /// One cell, one answer: the projectile probe, the range check, the object
+    /// ground Z and the movement slope factor read the same height for a cell
+    /// whose slope byte is past the native table.
+    #[test]
+    fn every_ground_reader_answers_the_same_height_for_an_unsupported_slope_byte() {
+        let mut terrain = flat_32_by_32();
+        {
+            let cell = &mut terrain.cells_mut_for_test()[10 * 32 + 10];
+            cell.level = 2;
+            cell.slope_type = 21;
+        }
+        let dummy = terrain.shared_cell_dummy();
+        let world_x = 10 * 256 + 128;
+        let world_y = 10 * 256 + 128;
+
+        // The projectile's ground probe.
+        assert_eq!(
+            projectile_ground_z(
+                Some(&terrain),
+                &dummy,
+                ProjectileCoord::new(world_x, world_y, 0)
+            ),
+            208,
+        );
+
+        // The range check keeps the target's Z.
+        let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(&terrain);
+        assert_eq!(
+            crate::sim::combat::in_range::native_ground_target_z(world_x, world_y, &cells),
+            208,
+        );
+
+        // An object without an exact coordinate stands on the same ground.
+        let entity = crate::sim::game_entity::GameEntity::test_default(1, "MTNK", "Test", 10, 10);
+        assert_eq!(
+            crate::sim::movement::ground_pose::object_ground_z_leptons(&entity, Some(&terrain)),
+            208,
+        );
+
+        // The movement factor sees the climb into that cell: the mover's own
+        // cell is flat ground, the destination is two levels up.
+        let flat = flat_32_by_32();
+        let factor = |grid: &ResolvedTerrainGrid| {
+            crate::sim::pathfinding::terrain_speed::fresh_track_speed_fraction(
+                crate::rules::locomotor_type::SpeedType::Track,
+                (9 * 256 + 128, 10 * 256 + 128),
+                (10, 10),
+                None,
+                grid,
+                &crate::sim::pathfinding::terrain_speed::TerrainSpeedConfig::default(),
+                false,
+            )
+        };
+        assert_ne!(
+            factor(&terrain),
+            factor(&flat),
+            "the destination's height decides the uphill factor",
+        );
+        assert_ne!(f64::from_bits(factor(&terrain).bits()), 1.0);
     }
 
     /// A cell off the map is the shared fallback CellClass that

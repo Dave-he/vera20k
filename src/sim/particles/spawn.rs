@@ -390,13 +390,6 @@ impl Simulation {
         );
         self.substrate.particle_systems.insert(sys);
         self.reveal_particle_system(stable_id);
-        // A system at 0,0,0 gets no glow even where VERA reveals it
-        // (`unlimbo_alpha_shape`).
-        self.unlimbo_alpha_shape(
-            stable_id,
-            crate::sim::world::ObjectKind::ParticleSystem,
-            rules,
-        );
         Some(stable_id)
     }
 
@@ -428,16 +421,14 @@ impl Simulation {
             0,
         );
         let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
-        let Ok(z) = crate::sim::movement::ground_pose::query_ground_height(
+        let z = crate::sim::movement::ground_pose::query_ground_height(
             &cells,
             crate::sim::components::DriveCoord {
                 x: center.x,
                 y: center.y,
                 z: 0,
             },
-        ) else {
-            return false;
-        };
+        );
         self.spawn_particle_system(
             type_id,
             IVec3::new(center.x, center.y, z),
@@ -766,7 +757,8 @@ pub(super) fn spawn_particle(
     let Some(pt_id) = pst.holds_what else {
         return false;
     };
-    let particle = Particle::new(pt_id, coords, target_coords, rules, sim);
+    let pt = rules.particle_type(pt_id);
+    let particle = Particle::new(pt_id, coords, target_coords, pt, sim);
     sys.particles.push(particle);
     true
 }
@@ -924,7 +916,7 @@ mod tests {
             kind,
             IVec3::new(256, 256, 0),
             IVec3::new(512, 256, 0),
-            &rules,
+            rules.particle_type(kind),
             &mut sim,
         );
         assert_eq!(sim.scenario_rng.logical_state(), expected.logical_state());
