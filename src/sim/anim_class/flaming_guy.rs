@@ -266,10 +266,12 @@ impl Simulation {
                 } else {
                     ground
                 };
+                let ground = query_ground_height(&cells, point(coord));
                 if !state.fall.falling() {
                     let ground = query_ground_height(&cells, point(coord))
                         .expect("native runner ground slope");
                     if coord.z >= deck_surface_z(&cells, cell, ground) {
+                    let ground = query_ground_height(&cells, point(coord));
                         let position = cells.coord(cell);
                         if cells.flags(cell) & 0x100 == 0
                             && cells.flags(cells.lookup(neighbor(position, 6))) & 0x100 == 0
@@ -326,7 +328,6 @@ impl Simulation {
                 .as_ref()
                 .map(|terrain| {
                     query_ground_height(&NativeCellQuery::canonical(terrain), point(coord))
-                        .expect("native falling runner ground slope")
                 })
                 .unwrap_or(0);
             let landed = coord.z <= ground;

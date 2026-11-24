@@ -53,6 +53,7 @@ pub(super) fn apply(
             ground.wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS)
         };
         (selected, DriveCoord { x, y, z })
+        let z = crate::sim::movement::ground_pose::query_ground_height(&cells, point);
     };
     for dx in -2i16..=2 {
         for dy in -2i16..=2 {

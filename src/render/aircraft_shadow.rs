@@ -45,6 +45,7 @@ pub(crate) fn pose(
     let deck_lift = deck.wrapping_sub(floor);
     let surface = if context.on_bridge { deck } else { floor };
     let height = z.wrapping_sub(surface);
+        crate::util::lepton::ground_height_leptons_clamped(cell.level as u8, cell.ramp, x, y);
     //414775..4147EC checks the neighboring bridge segment as well as the
     //current Cell's bridge flag. It uses the Cell's stored coordinate.
     let bridge_height =
