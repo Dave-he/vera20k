@@ -73,6 +73,8 @@ impl RuleSet {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_ra2_for_test(&mut self, ra2: bool) {
         self.apply_ra2(ra2);
+    }
+
     /// The handle of the object of `category` whose stored ID is exactly `id`.
     ///
     /// Registry construction keeps one slot per category and ASCII
@@ -1972,12 +1974,10 @@ impl RuleSet {
             ares: false,
             ares_kept_off: false,
             phobos: false,
-<<<<<<< HEAD
             ra2: false,
-=======
             verax: false,
->>>>>>> feature/verax-data-switch
             reads_ares_way: false,
+            vera_features: crate::rules::vera_features::VeraFeatures::from_ini(ini),
             ares_global_controls: processed.ares_global_controls().clone(),
             ares_mouse_cursors: processed.ares_mouse_cursors().clone(),
             ares_super_weapon_cursors: processed
