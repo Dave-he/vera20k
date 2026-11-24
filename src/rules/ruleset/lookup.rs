@@ -851,6 +851,7 @@ impl RuleSet {
         self.phobos
     }
 
+<<<<<<< ours
     /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md): original
     /// Red Alert 2's rules where they differ from Yuri's Revenge. Sim and
     /// rules read this one answer; app, asset and INI-root code read the
@@ -858,6 +859,14 @@ impl RuleSet {
     #[inline]
     pub fn ra2(&self) -> bool {
         self.ra2
+=======
+    /// Whether VeraX plays in this game: its Rules layers or map hold a VeraX
+    /// key (`rules::verax_switch`). Every build reads this one answer, so a
+    /// game that ships the key plays the same everywhere.
+    #[inline]
+    pub fn verax(&self) -> bool {
+        self.verax
+>>>>>>> theirs
     }
 
     /// Whether this game's Rules were read the Ares way
