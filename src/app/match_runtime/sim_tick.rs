@@ -337,7 +337,7 @@ pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64
         super::scenario_exit::scenario_exit_destination(
             state.match_state.session_mode(),
             outcome,
-            state.match_state.map_basic.skip_score.unwrap_or(false),
+            state.match_state.map_basic.skips_score(),
             cooperative,
             title,
             detail,
@@ -565,7 +565,7 @@ fn build_campaign_score_screen_model_from_sources(
 }
 
 fn resolve_campaign_score_label(state: &AppState, native_key: &str) -> String {
-    state.csf_text(native_key)
+    crate::app::frontend::shell_pass::resolve_csf(state, native_key).into_owned()
 }
 
 fn format_campaign_score_time(total_seconds: i32) -> String {
@@ -695,7 +695,7 @@ fn build_score_screen_model(
         snapshot.clone()
     };
     let raw_snapshot = &snapshot;
-    let computer = state.csf_text("TXT_COMPUTER");
+    let computer = crate::app::frontend::shell_pass::resolve_csf(state, "TXT_COMPUTER");
     let rows = resolve_score_rows(
         sim,
         raw_snapshot,
