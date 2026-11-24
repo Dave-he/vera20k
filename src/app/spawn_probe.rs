@@ -114,7 +114,6 @@ pub(crate) struct BuildIdentity {
     /// `network_build` covers.
     pub phobos: bool,
     pub npatch: bool,
-    pub verax: bool,
     /// Informational: the build's platform.
     pub target: &'static str,
     /// Informational: the commit this build was made from, as its builder
@@ -217,7 +216,6 @@ pub(crate) fn build_identity() -> BuildIdentity {
         network_build: env!("VERA20K_NETWORK_BUILD").to_owned(),
         phobos: crate::rules::PHOBOS_ENABLED,
         npatch: crate::rules::NPATCH_ENABLED,
-        verax: crate::rules::VERAX_ENABLED,
         target: if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             "wasm32"
         } else {
@@ -603,7 +601,7 @@ pub(crate) fn run_desktop(
     ares: Option<crate::util::ares_launch::AresSetting>,
 ) -> Result<ProbeReport> {
     let config = crate::util::config::GameConfig::load()?;
-    let mut config = match ra2_dir {
+    let config = match ra2_dir {
         Some(directory) => config.with_retail_directory(
             directory
                 .canonicalize()
@@ -611,8 +609,6 @@ pub(crate) fn run_desktop(
         )?,
         None => config,
     };
-    // RA2 mode as startup takes it: `-ra2` or VERA.INI's choice.
-    config.use_ra2_mode(existing_ra2_mode(config.paths.settings_dir()));
     let personal_rules = existing_personal_rules(config.paths.settings_dir())?;
     let ares = ares.unwrap_or_else(|| existing_ares_setting(config.paths.settings_dir()));
     let map = map
@@ -652,17 +648,6 @@ pub(crate) fn existing_ares_setting(settings_dir: &Path) -> crate::util::ares_la
     )
     .retained_profile
     .ares
-}
-
-/// The player's RA2 Mode choice as startup reads it from VERA.INI.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn existing_ra2_mode(settings_dir: &Path) -> bool {
-    crate::app::persistence::options_profile::RetailOptionsLoad::from_settings(
-        settings_dir,
-        &Default::default(),
-    )
-    .retained_profile
-    .ra2_mode
 }
 
 /// The player's Options switches as startup reads them from VERA.INI.
@@ -937,8 +922,7 @@ mod tests {
                 "npatch",
                 "package_version",
                 "phobos",
-                "target",
-                "verax"
+                "target"
             ]
         );
     }
@@ -1034,7 +1018,7 @@ mod tests {
         // by its folder in `Mods`.
         let parts = serde_json::to_value(&report.rules_parts).unwrap();
         assert_eq!(
-            parts["settings"]["resources"]["roots"][3],
+            parts["settings"]["resources"]["roots"][9],
             "custom-modes.ini"
         );
         assert_eq!(parts["settings"]["mod"]["title"], "Catalog");
