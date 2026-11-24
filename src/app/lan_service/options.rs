@@ -20,7 +20,7 @@ use crate::net::lan_messages::game_name_hash;
 use crate::net::lan_messages::setup;
 use crate::skirmish_launch::{
     AiDifficulty, LaunchCountry, LaunchStartPosition, LaunchTeam, NETWORK_PLAYER_SLOT_COUNT,
-    SkirmishAiSlot, SkirmishLaunchMode, SkirmishLaunchOptions, SkirmishLocalSlot,
+    SkirmishAiSlot, SkirmishLaunchMode, SkirmishLaunchOptions,
 };
 
 pub(super) fn publish_options(state: &mut AppState) -> Result<bool> {
@@ -139,8 +139,7 @@ pub(super) fn publish_options(state: &mut AppState) -> Result<bool> {
 
 /// The host's full options (`SetupKind::Options`), replaced whole on every
 /// revision. Only a game of the same build reads them: the join refuses any
-/// other (reason 8), and a guest refuses options that name another build as
-/// invalid (`admit_host_room`).
+/// other (reason 8), and a guest checks `agreement` again before the rest.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtendedOptions {
@@ -168,14 +167,38 @@ enum TaggedOptionsBody {
 
 #[derive(Debug, thiserror::Error)]
 enum OptionsRefusal {
+    #[error("LAN gameplay build mismatch")]
+    OtherBuild,
     #[error("invalid LAN options JSON: {0}")]
     Malformed(#[from] serde_json::Error),
     #[error("invalid LAN room speeds: applied {current_speed}, selected {game_speed}")]
     InvalidSpeed { current_speed: u32, game_speed: i32 },
 }
 
+impl OptionsRefusal {
+    fn message_key(&self) -> &'static str {
+        match self {
+            Self::OtherBuild => "VERA:LanHostBuildDiffers",
+            Self::Malformed(_) | Self::InvalidSpeed { .. } => "VERA:LanOptionsInvalid",
+        }
+    }
+}
+
 impl ExtendedOptions {
-    fn decode(bytes: &[u8]) -> std::result::Result<Self, OptionsRefusal> {
+    fn decode(bytes: &[u8], version: &str) -> std::result::Result<Self, OptionsRefusal> {
+        // Read the agreement alone so a different build is named regardless
+        // of its options body or which room fields its version carried.
+        #[derive(serde::Deserialize)]
+        struct Agreement {
+            agreement: MultiplayerAgreement,
+        }
+        if serde_json::from_slice::<Agreement>(bytes)?
+            .agreement
+            .version
+            != version
+        {
+            return Err(OptionsRefusal::OtherBuild);
+        }
         let options: Self = serde_json::from_slice(bytes)?;
         let selectable = crate::sim::game_options::is_selectable_game_speed;
         if !u8::try_from(options.current_speed).is_ok_and(selectable)
@@ -484,9 +507,20 @@ pub(super) fn receive_extended(
             {
                 return Ok(());
             }
-            let result = ExtendedOptions::decode(bytes)
-                .map_err(anyhow::Error::from)
-                .and_then(|options| receive_host_options(state, scope, options, host));
+            let options = match ExtendedOptions::decode(
+                bytes,
+                &crate::app::shell_network_setup::agreement::version(),
+            ) {
+                Ok(options) => options,
+                Err(refusal) => {
+                    super::reject_setup_compatibility(
+                        state,
+                        &crate::i18n::tr(refusal.message_key()),
+                    );
+                    return Err(refusal.into());
+                }
+            };
+            let result = receive_host_options(state, scope, options, host);
             if result.is_err() {
                 super::reject_setup_compatibility(
                     state,
@@ -568,12 +602,6 @@ fn admit_host_room(
     options: &ExtendedOptions,
     host: &(String, SocketAddrV4),
 ) -> Result<(Option<HostOptions>, Vec<SocketAddrV4>)> {
-    // The join admits only this build (reason 8, and the guest's own check
-    // of the host's proof), so options naming another are not this room's.
-    ensure!(
-        options.agreement.version == crate::app::shell_network_setup::agreement::version(),
-        "LAN options name another build"
-    );
     ensure!(
         crate::map::source::valid_source_sha256(&options.agreement.rules_digest),
         "invalid LAN rules agreement"
@@ -781,7 +809,7 @@ fn host_options(
             .iter_mut()
             .find(|human| human.name.eq_ignore_ascii_case(&choices.name))
         {
-            human.slot = decoded_choices(
+            human.slot = super::picks::decoded_pick(
                 &human.slot,
                 choices.country,
                 choices.color,
@@ -799,7 +827,7 @@ fn host_options(
         let old = session
             .network_row_choices(row)
             .ok_or_else(|| anyhow!("no setup row {row}"))?;
-        let choices = decoded_choices(&old, ai.country, ai.color, ai.start, ai.team)?;
+        let choices = super::picks::decoded_pick(&old, ai.country, ai.color, ai.start, ai.team)?;
         opponents.push(SkirmishAiSlot {
             raw_slot_index: row,
             country: choices.country,
@@ -826,53 +854,6 @@ fn host_options(
         cooperative_difficulty: room.cooperative_difficulty,
         seed: Some(room.seed),
     })
-}
-
-pub(super) fn decoded_choices(
-    old: &SkirmishLocalSlot,
-    country: i32,
-    color: i32,
-    start: i32,
-    team: i32,
-) -> Result<SkirmishLocalSlot> {
-    let mut slot = old.clone();
-    ensure!(
-        country == -3 || country == -2 || (0..=i32::from(u16::MAX)).contains(&country),
-        "country outside native registry domain"
-    );
-    slot.country_random = country == -2;
-    if country >= 0 {
-        slot.country = LaunchCountry::from_country_index(country as u32);
-    } else if country == -2 {
-        //696F99 clears the concrete country when SetCountry receives Random.
-        //The AI-array parser5E5BAB..5E5C3C likewise replaces its word with -2; there
-        //is no previous display-row country to retain in that representation.
-        slot.country = LaunchCountry::America;
-    }
-    ensure!(
-        color == -2 || (0..=i32::from(u8::MAX)).contains(&color),
-        "color outside native slot domain"
-    );
-    slot.color_random = color == -2;
-    if color >= 0 {
-        slot.color_index = color as u8;
-    } else {
-        //696FC9 sets the concrete color to -1 for Random. The Rust slot
-        //represents that sentinel with color_random; its unused u8 payload
-        //has canonical value0, independent of whichever row was displayed.
-        slot.color_index = 0;
-    }
-    slot.start_position = match start {
-        -2 | -1 => LaunchStartPosition::Auto,
-        0..=29 => LaunchStartPosition::Position(start as u8),
-        _ => anyhow::bail!("start outside supported waypoint domain"),
-    };
-    slot.team = match team {
-        -2 | -1 => LaunchTeam::None,
-        0..=255 => LaunchTeam::Team(team as u8),
-        _ => anyhow::bail!("team outside native slot domain"),
-    };
-    Ok(slot)
 }
 
 pub(super) fn decoded_difficulty(value: i32) -> Result<AiDifficulty> {
@@ -1028,11 +1009,15 @@ mod tests {
 
     fn sent(host: &MatchSession) -> ExtendedOptions {
         let envelope = projected_envelope(host);
-        ExtendedOptions::decode(&serde_json::to_vec(&envelope).unwrap()).unwrap()
+        ExtendedOptions::decode(
+            &serde_json::to_vec(&envelope).unwrap(),
+            &envelope.agreement.version,
+        )
+        .unwrap()
     }
 
     #[test]
-    fn campaign_envelope_keeps_two_speeds_and_refuses_an_unknown_body() {
+    fn campaign_envelope_keeps_two_speeds_and_refuses_mixed_build_before_body_decode() {
         let mut guest = fixture(false);
         let mut envelope = projected_envelope(&fixture(true));
         let campaign: CampaignRoom = serde_json::from_value(serde_json::json!({
@@ -1058,7 +1043,11 @@ mod tests {
         envelope.current_speed = 2;
         envelope.game_speed = 6;
         let mut bytes = serde_json::to_value(&envelope).unwrap();
-        let decoded = ExtendedOptions::decode(&serde_json::to_vec(&bytes).unwrap()).unwrap();
+        let decoded = ExtendedOptions::decode(
+            &serde_json::to_vec(&bytes).unwrap(),
+            &envelope.agreement.version,
+        )
+        .unwrap();
         let TaggedOptionsBody::Campaign { room, seed } = decoded.body.clone() else {
             panic!("lost campaign tag")
         };
@@ -1076,7 +1065,11 @@ mod tests {
         bytes["body"] = serde_json::json!({"kind": "future"});
         let incompatible = serde_json::to_vec(&bytes).unwrap();
         assert!(matches!(
-            ExtendedOptions::decode(&incompatible),
+            ExtendedOptions::decode(&incompatible, "released-build"),
+            Err(OptionsRefusal::OtherBuild),
+        ));
+        assert!(matches!(
+            ExtendedOptions::decode(&incompatible, &envelope.agreement.version),
             Err(OptionsRefusal::Malformed(_)),
         ));
     }
@@ -1112,13 +1105,10 @@ mod tests {
         );
         let guest = fixture(false);
         let modes = crate::skirmish_modes::stock_skirmish_modes();
-        let own = envelope.agreement.version.clone();
-        for (build, incoming_mode, incoming_capacity, expected) in [
-            (own.as_str(), i32::MAX, capacity, "unknown LAN game mode"),
-            (own.as_str(), mode, 0, "host map capacity must be positive"),
-            ("another", mode, capacity, "name another build"),
+        for (incoming_mode, incoming_capacity, expected) in [
+            (i32::MAX, capacity, "unknown LAN game mode"),
+            (mode, 0, "host map capacity must be positive"),
         ] {
-            envelope.agreement.version = build.to_owned();
             let TaggedOptionsBody::Stock { room, .. } = &mut envelope.body else {
                 panic!("stock test fixture")
             };
@@ -1176,7 +1166,8 @@ mod tests {
             game_speed: 1,
             ..Default::default()
         };
-        let received = ExtendedOptions::decode(&payload).unwrap();
+        let version = &envelope.agreement.version;
+        let received = ExtendedOptions::decode(&payload, version).unwrap();
         apply(&mut guest, &received);
         received.apply_current_speed(&mut effective);
         assert_eq!(effective.game_speed, 3);
@@ -1205,25 +1196,31 @@ mod tests {
     }
 
     #[test]
-    fn invalid_options_are_refused_and_stale_options_cannot_reapply() {
+    fn room_refusal_precedes_body_decode_and_stale_options_cannot_reapply() {
         let host = fixture(true);
         let envelope = projected_envelope(&host);
-        // An earlier build's layout does not read as this one's.
+        let version = &envelope.agreement.version;
         let legacy = serde_json::json!({
             "agreement": {"version": "older-build", "rules_digest": "0".repeat(64)},
             "room": {"current_speed": 3, "options": {"game_speed": 4}}
         });
+        let error = ExtendedOptions::decode(&serde_json::to_vec(&legacy).unwrap(), version)
+            .err()
+            .unwrap();
+        assert!(matches!(error, OptionsRefusal::OtherBuild));
+        assert_eq!(error.message_key(), "VERA:LanHostBuildDiffers");
         assert!(matches!(
-            ExtendedOptions::decode(&serde_json::to_vec(&legacy).unwrap()),
-            Err(OptionsRefusal::Malformed(_))
+            ExtendedOptions::decode(&serde_json::to_vec(&envelope).unwrap(), "older-build"),
+            Err(OptionsRefusal::OtherBuild)
         ));
 
         let mut invalid = serde_json::to_value(&envelope).unwrap();
         invalid["current_speed"] = 7.into();
-        assert!(matches!(
-            ExtendedOptions::decode(&serde_json::to_vec(&invalid).unwrap()),
-            Err(OptionsRefusal::InvalidSpeed { .. })
-        ));
+        let error = ExtendedOptions::decode(&serde_json::to_vec(&invalid).unwrap(), version)
+            .err()
+            .unwrap();
+        assert!(matches!(error, OptionsRefusal::InvalidSpeed { .. }));
+        assert_eq!(error.message_key(), "VERA:LanOptionsInvalid");
 
         let scope = crate::net::lan_messages::SessionScope {
             epoch: [1; 16],
@@ -1372,7 +1369,14 @@ mod tests {
             complete = receive.receive(part, 1).unwrap().or(complete);
         }
         let (_, bytes) = complete.unwrap();
-        apply(&mut guest, &ExtendedOptions::decode(&bytes).unwrap());
+        apply(
+            &mut guest,
+            &ExtendedOptions::decode(
+                &bytes,
+                &crate::app::shell_network_setup::agreement::version(),
+            )
+            .unwrap(),
+        );
         let names = projected_roster(&host).unwrap();
         guest
             .accept_network_roster(parsed_roster(&guest, &names).unwrap())
