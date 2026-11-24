@@ -73,11 +73,16 @@ impl RuleSet {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_ra2_for_test(&mut self, ra2: bool) {
         self.apply_ra2(ra2);
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_9xrbw26/ours
 <<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp2gxbkwy0/ours
 <<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpfclgmn8i/ours
 =======
 =======
 >>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp2gxbkwy0/theirs
+=======
+    }
+
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_9xrbw26/theirs
     /// The handle of the object of `category` whose stored ID is exactly `id`.
     ///
     /// Registry construction keeps one slot per category and ASCII
@@ -86,10 +91,13 @@ impl RuleSet {
     fn object_handle_by_id(&self, category: ObjectCategory, id: &str) -> Option<TypeHandle> {
         self.type_handle_in_category(category, id)
             .filter(|&handle| self.object_by_handle(handle).id == id)
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_9xrbw26/ours
 <<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp2gxbkwy0/ours
 >>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpfclgmn8i/theirs
 =======
 >>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp2gxbkwy0/theirs
+=======
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_9xrbw26/theirs
     }
 
     fn project(processed: &ProcessedRulesLayers) -> Result<Self, RulesError> {
@@ -1981,6 +1989,7 @@ impl RuleSet {
             ares: false,
             ares_kept_off: false,
             phobos: false,
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_9xrbw26/ours
 <<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp2gxbkwy0/ours
             ra2: false,
 =======
@@ -1990,7 +1999,12 @@ impl RuleSet {
             verax: false,
 >>>>>>> feature/verax-data-switch
 >>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp2gxbkwy0/theirs
+=======
+            ra2: false,
+            verax: false,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp_9xrbw26/theirs
             reads_ares_way: false,
+            vera_features: crate::rules::vera_features::VeraFeatures::from_ini(ini),
             ares_global_controls: processed.ares_global_controls().clone(),
             ares_mouse_cursors: processed.ares_mouse_cursors().clone(),
             ares_super_weapon_cursors: processed
