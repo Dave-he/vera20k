@@ -827,6 +827,8 @@ pub struct RuleSet {
     /// Empty for every rules set without that section — which is all retail
     /// data — and an empty catalog is what keeps the feature entirely inert.
     personalities: crate::rules::personality::PersonalityCatalog,
+    /// Optional computer-player policy from `[VeraAI]`. Retail rules keep the stock AI.
+    vera_ai: crate::rules::vera_ai::VeraAiPolicy,
     /// `[CommanderFeedback]`: the talking-head layer's own switches, next to
     /// the personalities they govern.
     commander_feedback: crate::rules::personality::CommanderFeedbackRules,
@@ -983,24 +985,13 @@ pub struct RuleSet {
     /// Whether Phobos plays in this game, decided once from its Rules
     /// projection by `rules::phobos_switch`. Read through [`Self::phobos`].
     phobos: bool,
-<<<<<<< HEAD
-=======
->>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmper6f_cyp/theirs
     /// VERA: whether this game plays RA2 Mode (docs/ra2-mode.md), decided once
     /// at load from the launch's choice (`util::ra2_launch`). Read through
     /// [`Self::ra2`].
     ra2: bool,
-<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmper6f_cyp/ours
-=======
     /// Whether VeraX plays in this game, decided once from its Rules layers
     /// by `rules::verax_switch`. Read through [`Self::verax`].
     verax: bool,
->>>>>>> feature/verax-data-switch
-=======
-    /// Whether VeraX plays in this game, decided once from its Rules layers
-    /// by `rules::verax_switch`. Read through [`Self::verax`].
-    verax: bool,
->>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmper6f_cyp/theirs
     /// Whether its Rules were read the Ares way (`ares_switch::ares_way`).
     /// Read through [`Self::reads_ares_way`].
     reads_ares_way: bool,

@@ -1,9 +1,6 @@
 [package]
 name = "vera20k-core"
 version = "0.4.2"
-=======
-version = "0.4.1"
->>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpob3a4s14/theirs
 edition = "2024"
 description = "VERA20k's GPU-free engine: assets, rules, map, simulation, lockstep and the headless scenario"
 publish = false
@@ -33,6 +30,14 @@ path = "bin/sim-bench.rs"
 [[bin]]
 name = "vera20k-play"
 path = "bin/vera20k-play.rs"
+
+[[bin]]
+name = "ai-eval"
+path = "bin/ai-eval.rs"
+
+[[bin]]
+name = "ai-train"
+path = "bin/ai-train.rs"
 
 # The saved-game layout id the browser build compiles in (tools/wasm/build.py).
 [[bin]]
