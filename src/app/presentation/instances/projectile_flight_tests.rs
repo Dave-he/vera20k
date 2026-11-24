@@ -270,8 +270,12 @@ fn original_cannon_launch_motion_and_live_bridge_draw_form_one_production_chain(
         terrain.shared_cell_dummy().stamp_coord(123, -44);
         let state_before = sim.state_hash();
         let dummy_before = terrain.shared_cell_dummy().snapshot();
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpmw9_zmxn/ours
         let (ground, deck) =
             floor_probe(terrain, projectile.position().x, projectile.position().y).unwrap();
+=======
+        let (ground, deck) = floor_probe(terrain, projectile.position().x, projectile.position().y);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpmw9_zmxn/theirs
         assert_eq!(
             deck.is_some(),
             flags & 0x100 != 0,
