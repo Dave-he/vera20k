@@ -43,7 +43,8 @@ impl RuleSet {
     /// registry reads that way (`ares_switch::ares_way`). The projection's
     /// reader lookups are recorded, so the per-game Ares and Phobos switches
     /// it stores ([`Self::ares`], [`Self::phobos`]) also count the keys only
-    /// these readers read.
+    /// these readers read. VeraX's own switch ([`Self::verax`]) is a VeraX key
+    /// the game's Rules hold.
     pub fn from_processed_rules(processed: &ProcessedRulesLayers) -> Result<Self, RulesError> {
         let _ares_way = crate::rules::ares_switch::read_ares_way(
             processed.native_registry_state().reads_ares_way(),
@@ -51,26 +52,10 @@ impl RuleSet {
         let (rules, reads) = crate::rules::ares_switch::record(|| Self::project(processed));
         let mut rules = rules?;
         rules.ares = processed.ares_inputs().decide(&reads);
-        rules.ares_kept_off = processed.ares_inputs().kept_off(&reads);
         rules.phobos = crate::rules::phobos_switch::decide(&reads);
+        rules.verax = crate::rules::verax_switch::decide(processed.ini());
         rules.reads_ares_way = processed.native_registry_state().reads_ares_way();
-        rules.apply_ra2(crate::util::ra2_launch::enabled());
         Ok(rules)
-    }
-
-    /// Record whether this game plays RA2 Mode, with what each type keeps of
-    /// that answer ([`ObjectType::occupants_fire`]). The answer's one writer.
-    fn apply_ra2(&mut self, ra2: bool) {
-        self.ra2 = ra2;
-        for object in &mut self.object_list {
-            object.ra2_occupy_fire = ra2;
-        }
-    }
-
-    /// Test-only: play this game in RA2 Mode, or not, as a load would decide.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_ra2_for_test(&mut self, ra2: bool) {
-        self.apply_ra2(ra2);
     }
 
     fn project(processed: &ProcessedRulesLayers) -> Result<Self, RulesError> {
@@ -1471,15 +1456,6 @@ impl RuleSet {
             .section_or_empty("AI")
             .read_int("AIBaseSpacing", 1)
             .clamp(-AI_BASE_SPACING_LIMIT, AI_BASE_SPACING_LIMIT);
-        // Original-RA2 `[AI]` ore-scan radii (game.exe 0x0064D005/0x0064D025,
-        // ReadInt into RulesClass+0x13E0/+0x13E4; constructor default 0). YR
-        // has no such keys, so it reads the 0 default with no behavior change.
-        let tiberium_near_scan = ini
-            .section_or_empty("AI")
-            .read_int("TiberiumNearScan", 0);
-        let tiberium_far_scan = ini
-            .section_or_empty("AI")
-            .read_int("TiberiumFarScan", 0);
         // `DifficultyClass::ReadINI_IntVector @ 0x00475D70`, reached by
         // `RulesClass::ReadGeneral` for AISlaveMinerNumber
         // `0x00670585..0x006705B7`, AIExtraRefineries `0x006705F9..0x0067062A`
@@ -1494,39 +1470,6 @@ impl RuleSet {
         let allied_base_defense_counts = parse_difficulty_vector("AlliedBaseDefenseCounts");
         let soviet_base_defense_counts = parse_difficulty_vector("SovietBaseDefenseCounts");
         let third_base_defense_counts = parse_difficulty_vector("ThirdBaseDefenseCounts");
-        // Original RA2 hardcodes these three difficulty vectors in game.exe and
-        // does not print them into rules.ini (YR moved them to rulesmd.ini with
-        // the "formerly hardcoded" comment). With no INI value VERA would build
-        // empty vectors -> BasePlan preflight fails -> MCV deploy is refused and
-        // the AI never leaves its opening lull. Only the RA2 launch profile
-        // substitutes the native hardcoded values; YR data always carries the
-        // keys, so the YR path is untouched.
-        let (ai_slave_miner_number, ai_extra_refineries, third_base_defense_counts) =
-            if crate::util::ra2_launch::enabled() {
-                (
-                    if ai_slave_miner_number.is_empty() {
-                        vec![4, 3, 2]
-                    } else {
-                        ai_slave_miner_number
-                    },
-                    if ai_extra_refineries.is_empty() {
-                        vec![2, 1, 0]
-                    } else {
-                        ai_extra_refineries
-                    },
-                    if third_base_defense_counts.is_empty() {
-                        vec![25, 22, 6]
-                    } else {
-                        third_base_defense_counts
-                    },
-                )
-            } else {
-                (
-                    ai_slave_miner_number,
-                    ai_extra_refineries,
-                    third_base_defense_counts,
-                )
-            };
         // gamemd-derived: `RulesClass::Constructor @ 0x00666922` stores 20 at
         // +0xE0C; `RulesClass::ReadGeneral @ 0x006701D9..0x006701FE` reads the
         // signed `AINavalYardAdjacency=` override.
@@ -2040,8 +1983,6 @@ impl RuleSet {
             allied_base_defense_counts,
             soviet_base_defense_counts,
             third_base_defense_counts,
-            tiberium_near_scan,
-            tiberium_far_scan,
             ai_naval_yard_adjacency,
             initial_veteran,
             infantry_ids,
@@ -2054,9 +1995,8 @@ impl RuleSet {
             emp_sparkles: None,
             // Decided by `from_processed_rules` once its readers ran.
             ares: false,
-            ares_kept_off: false,
             phobos: false,
-            ra2: false,
+            verax: false,
             reads_ares_way: false,
             ares_global_controls: processed.ares_global_controls().clone(),
             ares_mouse_cursors: processed.ares_mouse_cursors().clone(),
