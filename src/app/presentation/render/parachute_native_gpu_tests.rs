@@ -219,6 +219,9 @@ impl Scene {
             &self.runtime,
             &Default::default(),
             false,
+=======
+            None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpbkl0kp5d/theirs
         );
         let order = NativeDisplayOrder::from_world(&sim, None);
         let voxel_images = RefCell::new(VoxelImageCache::default());

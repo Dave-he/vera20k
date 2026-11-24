@@ -613,6 +613,9 @@ impl SlotScene {
             &self.scene.runtime,
             &Default::default(),
             false,
+=======
+            None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpp85zvp4q/theirs
         );
         let record = frame.object(self.plant).unwrap();
         let viewer_id = sim.session().current_house();
