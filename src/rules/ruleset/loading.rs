@@ -2057,7 +2057,12 @@ impl RuleSet {
             ares_kept_off: false,
             phobos: false,
             ra2: false,
+<<<<<<< ours
+=======
+            verax: false,
+>>>>>>> theirs
             reads_ares_way: false,
+            vera_features: crate::rules::vera_features::VeraFeatures::from_ini(ini),
             ares_global_controls: processed.ares_global_controls().clone(),
             ares_mouse_cursors: processed.ares_mouse_cursors().clone(),
             ares_super_weapon_cursors: processed
