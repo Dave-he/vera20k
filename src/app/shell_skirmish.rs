@@ -516,6 +516,19 @@ impl App {
 
     /// Start's validation box `0xCE` for `err`, which takes the name edit's
     /// focus.
+    #[cfg_attr(test, allow(dead_code))]
+    fn skirmish_validation_message(
+        err: &crate::skirmish_launch::LaunchValidationError,
+    ) -> Option<String> {
+        use crate::skirmish_launch::LaunchValidationError as Error;
+        match err {
+            // VERA: map archives are optional, so the list can be empty.
+            Error::NoSelectedMap => Some(crate::i18n::tr("VERA:NoMapsFound")),
+            Error::NoSelectedMode { .. } => Some(crate::i18n::tr("VERA:NoModesFound")),
+            _ => None,
+        }
+    }
+
     fn show_skirmish_validation_box(
         state: &mut AppState,
         err: &crate::skirmish_launch::LaunchValidationError,
@@ -538,6 +551,8 @@ impl App {
             ),
             // VERA: map archives are optional, so the list can be empty.
             Error::NoSelectedMap => crate::i18n::tr("VERA:NoMapsFound"),
+            // VERA: the mode roster comes from MPModesMD.INI and may be empty.
+            Error::NoSelectedMode { .. } => crate::i18n::tr("VERA:NoModesFound"),
             _ => return log::warn!("Could not start skirmish shell session: {err:?}"),
         };
         let ok = state.csf_label("TXT_OK", "OK");
@@ -1701,5 +1716,32 @@ mod tests {
             App::remap_record_index(Some("BRAVO.YRM"), Some(0), &[]),
             None
         );
+    }
+}
+
+#[cfg(all(test, tests_app))]
+mod missing_mode_tests {
+    #[test]
+    fn an_empty_mode_roster_says_the_modes_are_missing() {
+        use super::*;
+        let shell = crate::ui::skirmish_shell::SkirmishShellState::default();
+        let maps = [crate::map::scenario_menu::MapMenuEntry {
+            file_name: "TEST.MAP".to_owned(),
+            display_name: "Test".to_owned(),
+            author: None,
+            preview: crate::map::preview::PreviewSection::default(),
+            multiplayer_start_waypoints: Vec::new(),
+            player_capacity: 8,
+            preview_source_bounds: None,
+        }];
+        let error = crate::ui::skirmish_shell::launch_session(&shell, &maps, &[], true)
+            .expect_err("an empty roster has no mode to start on");
+        assert!(matches!(
+            error,
+            crate::skirmish_launch::LaunchValidationError::NoSelectedMode { .. }
+        ));
+        let message = App::skirmish_validation_message(&error)
+            .expect("a missing mode tells the player why Start did nothing");
+        assert_eq!(message, crate::i18n::tr("VERA:NoModesFound"));
     }
 }
