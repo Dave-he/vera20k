@@ -60,6 +60,21 @@ impl RuleSet {
         Ok(rules)
     }
 
+    /// Record whether this game plays RA2 Mode, with what each type keeps of
+    /// that answer ([`ObjectType::occupants_fire`]). The answer's one writer.
+    fn apply_ra2(&mut self, ra2: bool) {
+        self.ra2 = ra2;
+        for object in &mut self.object_list {
+            object.ra2_occupy_fire = ra2;
+        }
+    }
+
+    /// Test-only: play this game in RA2 Mode, or not, as a load would decide.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_ra2_for_test(&mut self, ra2: bool) {
+        self.apply_ra2(ra2);
+    }
+
     /// The handle of the object of `category` whose stored ID is exactly `id`.
     ///
     /// Registry construction keeps one slot per category and ASCII
@@ -1370,12 +1385,8 @@ impl RuleSet {
         // Original-RA2 `[AI]` ore-scan radii (game.exe 0x0064D005/0x0064D025,
         // ReadInt into RulesClass+0x13E0/+0x13E4; constructor default 0). YR
         // has no such keys, so it reads the 0 default with no behavior change.
-        let tiberium_near_scan = ini
-            .section_or_empty("AI")
-            .read_int("TiberiumNearScan", 0);
-        let tiberium_far_scan = ini
-            .section_or_empty("AI")
-            .read_int("TiberiumFarScan", 0);
+        let tiberium_near_scan = ini.section_or_empty("AI").read_int("TiberiumNearScan", 0);
+        let tiberium_far_scan = ini.section_or_empty("AI").read_int("TiberiumFarScan", 0);
         // `DifficultyClass::ReadINI_IntVector @ 0x00475D70`, reached by
         // `RulesClass::ReadGeneral` for AISlaveMinerNumber
         // `0x00670585..0x006705B7`, AIExtraRefineries `0x006705F9..0x0067062A`
@@ -1889,6 +1900,9 @@ impl RuleSet {
             country_indices: country_side_registry.country_indices,
             side_ids: country_side_registry.side_ids,
             personalities,
+            vera_ai: crate::rules::vera_ai::VeraAiPolicy::from_ini(
+                ini.section_or_empty(crate::rules::vera_ai::SECTION),
+            ),
             commander_feedback: crate::rules::personality::parse_commander_feedback(ini),
             end_game_screens: crate::rules::end_game::parse_end_game_screens(
                 ini,
@@ -1959,6 +1973,7 @@ impl RuleSet {
             ares: false,
             ares_kept_off: false,
             phobos: false,
+            ra2: false,
             verax: false,
             reads_ares_way: false,
             vera_features: crate::rules::vera_features::VeraFeatures::from_ini(ini),
