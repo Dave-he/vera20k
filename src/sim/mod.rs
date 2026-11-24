@@ -87,6 +87,8 @@ pub(crate) mod locomotor_lift; // the Magnetron's IsLocomotor= lift (ImbueLocomo
 pub mod multiplayer_checksum;
 pub mod native_identity;
 pub(crate) mod object_fall;
+#[cfg(test)] // shared by test groups
+pub(crate) mod perf_probe;
 pub(crate) mod powered_by; // Ares PoweredBy= power sources (PoweredUnitClass 1006A6F0)
 pub(crate) mod powered_unit; // Robot Tanks offline without a PowersUnit= building (Deactivate 0x0070FC90)
 pub(crate) mod radar_jammer; // Ares RadarJamRadius= jammers (JammerClass 10068500)
@@ -134,7 +136,6 @@ pub mod world; // Simulation orchestrator, command dispatch, spawn, hash
 
 // --- Mission scheduler substrate + radio contact RPC vocabulary ---
 pub mod mission; // MissionType, MissionTimer, MissionControl (INI table)
-pub(crate) mod ra2_all02_diagnostic; // -ra2-only ALL02S owner/count trace -> logs/ra2.log
 pub mod radio; // RadioMessage / RadioResponse / RadioPayload
 
 // --- Movement: ground pathing, speed ramping, cell transitions,
