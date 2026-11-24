@@ -1,6 +1,9 @@
 [package]
 name = "vera20k-core"
 version = "0.4.2"
+=======
+version = "0.4.1"
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpob3a4s14/theirs
 edition = "2024"
 description = "VERA20k's GPU-free engine: assets, rules, map, simulation, lockstep and the headless scenario"
 publish = false
@@ -26,6 +29,11 @@ path = "bin/parity-digest.rs"
 name = "sim-bench"
 path = "bin/sim-bench.rs"
 
+# Headless skirmish control over JSON Lines (play_cli/README.md).
+[[bin]]
+name = "vera20k-play"
+path = "bin/vera20k-play.rs"
+
 # The saved-game layout id the browser build compiles in (tools/wasm/build.py).
 [[bin]]
 name = "snapshot-layout"
@@ -43,6 +51,7 @@ required-features = ["test-support"]
 assets = ["assets"]
 map = ["map"]
 net = ["net"]
+play-cli = ["play_cli"]
 rules-a-n = [
     "rules::a", "rules::b", "rules::c", "rules::d", "rules::e", "rules::f", "rules::g",
     "rules::h", "rules::i", "rules::j", "rules::k", "rules::l", "rules::m", "rules::n",
@@ -107,6 +116,7 @@ test-focus = []
 tests-assets = []
 tests-map = []
 tests-net = []
+tests-play-cli = []
 tests-rules-a-n = []
 tests-rules-o-z = []
 tests-scenario = []
