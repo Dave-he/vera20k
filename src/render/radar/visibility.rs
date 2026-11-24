@@ -74,25 +74,19 @@ fn radar_get_height_leptons(
                 .then(|| terrain.cell(rx as u16, ry as u16))
                 .flatten()
         })
-        .and_then(|cell| {
-            crate::util::lepton::ground_height_leptons(cell.level, cell.slope_type, x, y).ok()
+        .map(|cell| {
+            crate::util::lepton::ground_height_leptons_clamped(cell.level, cell.slope_type, x, y)
         })
         .unwrap_or_else(|| {
             i32::from(entity.position().z() as i8)
                 .wrapping_mul(crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS)
         });
     // `object_world_z_leptons(entity, None)`.
-    let surface = if entity.on_bridge() {
-        resolved_terrain
-            .and_then(|terrain| terrain.corrected_high_bridge_deck_level((rx as u16, ry as u16)))
-            .map_or_else(
-                || ground.wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS),
-                |deck| i32::from(deck) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS,
-            )
-    } else {
-        ground
-    };
-    entity.world_z_leptons_off_map().wrapping_sub(surface)
+    let mut height = entity.world_z_leptons_off_map().wrapping_sub(ground);
+    if entity.on_bridge() {
+        height = height.wrapping_sub(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS);
+    }
+    height
 }
 
 /// `MapClass::IsShrouded @ 0x00586360` for `viewer` at `point`
