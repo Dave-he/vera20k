@@ -136,6 +136,7 @@ build check first, and a rollback reads and compares the folder's AI INI as that
 did. With a
 mod in use ([modding guide](modding.md#the-mods-folder)) it also covers every file in the mod's
 folder but `mod.ini`, `veraui.ini` and `mod-files.txt`, by path and content, so players whose copies of a mod differ are
+<<<<<<< /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp530fljc6/ours
 refused as on any rules difference. A file that only shows, plays or tells one player
 something is left out by the ending of its name (`mod_files::SHOWN_KINDS`): text tables
 (`.csf`), fonts (`.fnt`), movies (`.bik`, `.vqa`), pictures only screens draw (`.pcx`, `.png`,
@@ -150,6 +151,9 @@ its WAV is there, and whether a palette loads decides a building's death animati
 does every archive, which can hold any file whatever it is named for. Nothing new is
 exchanged: a game from before this is another build and is refused by the build check
 first, and a rollback compares those files again. The effective declarations from `mod.ini` that
+=======
+refused as on any rules difference. The effective declarations from `mod.ini` that
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp530fljc6/theirs
 select what a match plays and the modes and maps a game offers also take part in this
 agreement: the Rules, Art, AI, mode roster and map catalog files
 (`IniRoots::agreed_files`), every archive name and the Ares requirement. Its display
@@ -866,6 +870,15 @@ doesn't offer it. A guest's own pick sent at the same moment carries its whole r
 wins on the host. Online, a game sends its room commands to the lobby one at a time; a
 newer options, map-status or ready command replaces an older one of the same kind that
 is still waiting, and goes out after whatever was queued before it.
+A guest's own pick travels as the `R` words the shell wrote, and the host reads them
+with the same owner the room's publication uses (`app::lan_service::picks`): a side
+(-3 while the seat watches, -2 for Random, else the country index up to 65535), a
+colour (-2 for Random, else the index up to 255), a start (-2 or -1 for Auto, else a
+waypoint below the shell's own 120 rows) and a team (-2 or -1 for no team, else the
+team index up to 255). A value outside its domain is refused rather than trimmed, so
+the row the host stores is the row the room re-applies. A guest of another build never
+reaches this path: it is refused at the build check. Online, a pick travels as the
+lobby's typed room data, not as these words, so the online wire is unchanged.
 
 ### Build check
 
