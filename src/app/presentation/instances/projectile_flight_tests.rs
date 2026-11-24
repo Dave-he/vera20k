@@ -272,6 +272,9 @@ fn original_cannon_launch_motion_and_live_bridge_draw_form_one_production_chain(
         let dummy_before = terrain.shared_cell_dummy().snapshot();
         let (ground, deck) =
             floor_probe(terrain, projectile.position().x, projectile.position().y).unwrap();
+=======
+        let (ground, deck) = floor_probe(terrain, projectile.position().x, projectile.position().y);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpotcgm_hx/theirs
         assert_eq!(
             deck.is_some(),
             flags & 0x100 != 0,

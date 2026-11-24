@@ -27,6 +27,9 @@ fn check_row(input: &Value, row: &Value, terrain: &ResolvedTerrainGrid) {
         xyz[2].as_i64().unwrap() as i32,
     );
     let (ground, deck) = super::super::foot_depth::floor_probe(terrain, coord.x, coord.y).unwrap();
+=======
+    let (ground, deck) = super::super::foot_depth::floor_probe(terrain, coord.x, coord.y);
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmpnpzo2ibc/theirs
     let actual = geometry(
         coord,
         ground,
