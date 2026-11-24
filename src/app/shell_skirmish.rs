@@ -566,6 +566,7 @@ impl App {
         selected_mode_id: i32,
         current_record_index: Option<usize>,
     ) {
+<<<<<<< ours
         (state.frontend.skirmish_shell_state.statics).hover("", crate::util::time::Instant::now());
         // A fresh `0x6B`: its widgets build on the first sync.
         crate::ui::skirmish_shell::choose_map_page::close(&mut state.frontend.shell_controller);
@@ -600,6 +601,51 @@ impl App {
             state.frontend.scenario_catalog.records(),
             &layout,
         ));
+=======
+        state.frontend.skirmish_shell_state.open_combo_dropdown = None;
+        state.frontend.skirmish_shell_state.dropdown_scroll_drag = None;
+        state.frontend.skirmish_shell_state.trackbar_hold = None;
+        state
+            .frontend
+            .skirmish_shell_state
+            .pressed_owner_draw_button = None;
+        crate::ui::skirmish_shell::clear_status_help_text(&mut state.frontend.skirmish_shell_state);
+        // VeraX: the game's data turns the Skirmish map hot reload on, so a
+        // map copied after launch appears without a restart. A network lobby
+        // keeps its launch snapshot, because the map list is local and peers
+        // must still compare the same catalog.
+        let current_record_index =
+            if Self::verax_map_reload(state.rules(), state.frontend.shell_route.network_setup()) {
+                Self::reload_skirmish_catalog(state, current_record_index)
+            } else {
+                current_record_index
+            };
+        let layout = Self::skirmish_choose_map_layout(state);
+        state.frontend.skirmish_shell_state.choose_map_modal =
+            Some(crate::ui::skirmish_shell::ChooseMapModalState::open(
+                if state.frontend.shell_route.network_setup() {
+                    {
+                        let room = state.match_state.session.network_room();
+                        crate::ui::skirmish_shell::ChooseMapContext::Network {
+                            observer: state
+                                .match_state
+                                .session
+                                .network_setup()
+                                .is_some_and(|launch| launch.local_player().is_observer()),
+                            tournament_room: room.tournament_or_clan(),
+                            clan_room: room.clan,
+                        }
+                    }
+                } else {
+                    crate::ui::skirmish_shell::ChooseMapContext::Skirmish
+                },
+                selected_mode_id,
+                current_record_index,
+                &state.frontend.skirmish_modes,
+                state.frontend.scenario_catalog.records(),
+                &layout,
+            ));
+>>>>>>> theirs
         // VERA: the starred maps list under Favorites, and online rooms list
         // the online map library under its own row.
         let favorites = crate::app::map_library::read_favorites(state);
