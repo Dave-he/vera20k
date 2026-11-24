@@ -654,6 +654,9 @@ fn retail_spy_plane_flight_counter_reaches_both_physical_hva_frames_on_gpu() {
             &scene.runtime,
             &Default::default(),
             false,
+=======
+            None,
+>>>>>>> /var/folders/tj/294t9lkn3rgb4jplqcqdwztw0000gn/T/tmp6ersmal8/theirs
         )
         .object(plane.stable_id())
         .cloned()
