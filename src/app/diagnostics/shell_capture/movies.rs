@@ -23,7 +23,11 @@ pub(crate) use lan::{LAN_CHECKPOINTS, LanTarget};
 mod wol;
 pub(crate) use wol::{WOL_CHECKPOINTS, WolTarget};
 mod opening;
-pub(super) use opening::OpeningTarget;
+pub(super) use opening::MAX_TRACE_CAPTURE_CELLS;
+pub(super) use opening::MAX_TRACE_LEGS;
+pub(crate) use opening::OpeningTarget;
+pub(super) use opening::TraceCaptureCells;
+pub(super) use opening::TraceLegs;
 
 /// Native control corpus read from this checkout's `tools/` at capture time.
 /// Diagnostics run from a development checkout, so the release binary does
@@ -682,7 +686,7 @@ impl MoviesCapture {
                 || self
                     .opening
                     .as_ref()
-                    .is_some_and(|opening| opening.mission_ended(state)),
+                    .is_some_and(|opening| opening.mission_ended(&state.match_state)),
             "movies capture left its admitted shell/loading route"
         );
         ensure!(
