@@ -28,7 +28,10 @@ mod score;
 mod skirmish;
 pub(crate) use skirmish::PresentedShell;
 
-use movies::{MAX_TRACE_CAPTURE_CELLS, MAX_TRACE_LEGS, TraceCaptureCells, TraceLegs, TraceOrders};
+use movies::{
+    MAX_TRACE_ATTACK_CELLS, MAX_TRACE_CAPTURE_CELLS, MAX_TRACE_LEGS, TraceAttackCells,
+    TraceCaptureCells, TraceLegs, TraceOrders,
+};
 
 pub(crate) const CAPTURE_FLAG: &str = "--shell-capture";
 const CHECKPOINT_MAIN_MENU_0XE2_STEADY: &str = "main-menu-0xe2-steady";
@@ -69,7 +72,12 @@ const CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE: &str = "campaign-all1-first-live-fram
 /// records trigger Springs from a retail mission. `-push` orders an attack-move
 /// and `-capture` names the buildings the probe captures, in order. The two
 /// segments may come in either order; the push cell and the capture cells
-/// name different places.
+/// name different places. `-train-<TYPE>-<N>` trains units, `-launch-<TYPE>-
+/// <X>-<Y>` clicks a superweapon at a cell once its cameo can fire,
+/// `-launch-at-<TICK>` delays that click, and `-c4-<X>-<Y>` names the cell
+/// of the building a C4 carrier sabotages. `-c4-at-<TICK>` delays that order.
+/// `-attack-<X>-<Y>[,<X>-<Y>...]` names the cells of the enemy buildings the
+/// player's units attack, and `-attack-at-<TICK>` delays that order.
 const CHECKPOINT_CAMPAIGN_TRIGGER_TRACE_PREFIX: &str = "campaign-trigger-trace-";
 const CHECKPOINT_CAMPAIGN_SOV1_FIRST_LIVE: &str = "campaign-sov1-first-live-frame";
 const CHECKPOINT_CAMPAIGN_ALL1_ABORT_RETURN: &str = "campaign-all1-abort-return";
@@ -2029,7 +2037,13 @@ fn parse_u32(value: String, flag: &str) -> Result<u32> {
 /// the `-push-<X>-<Y>` cell, the `-capture-<X>-<Y>[,<X>-<Y>...]` cell list,
 /// the `-legs-<tick>-<X>-<Y>[,<tick>-<X>-<Y>...]` leg list, the
 /// `-train-<TYPE>-<N>[,<TYPE>-<N>...]` unit list, the
-/// `-capture-after-<TICK>` delay and the `-film-<TICKS>` screenshot interval.
+/// `-capture-after-<TICK>` delay, the `-launch-<TYPE>-<X>-<Y>` superweapon
+/// click when ready, the `-launch-at-<TICK>` delay before that click, the
+/// `-c4-<X>-<Y>` cell of the building a C4 carrier sabotages, the
+/// `-c4-at-<TICK>` delay before that order, the `-attack-<X>-<Y>[,<X>-<Y>...]`
+/// cells of the enemy buildings the player's units attack, the
+/// `-attack-at-<TICK>` delay before that order, and the `-film-<TICKS>`
+/// screenshot interval.
 /// The segments may come in any order.
 fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
     // The capture list and the capture delay both start with "-capture-", so
@@ -2043,6 +2057,27 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
     let legs_at = value.find("-legs-");
     let train_at = value.find("-train-");
     let film_at = value.find("-film-");
+    // The launch and its delay both start with "-launch-", so the launch is
+    // the "-launch-" that is not the start of "-launch-at-".
+    let launch_after_at = value.find("-launch-at-");
+    let launch_at = value
+        .match_indices("-launch-")
+        .map(|(at, _)| at)
+        .find(|at| Some(*at) != launch_after_at);
+    // The sabotage and its delay both start with "-c4-", so the sabotage is
+    // the "-c4-" that is not the start of "-c4-at-".
+    let c4_after_at = value.find("-c4-at-");
+    let c4_at = value
+        .match_indices("-c4-")
+        .map(|(at, _)| at)
+        .find(|at| Some(*at) != c4_after_at);
+    // The attack and its delay both start with "-attack-", so the attack is
+    // the "-attack-" that is not the start of "-attack-at-".
+    let attack_after_at = value.find("-attack-at-");
+    let attack_at = value
+        .match_indices("-attack-")
+        .map(|(at, _)| at)
+        .find(|at| Some(*at) != attack_after_at);
     let starts = [
         push_at,
         capture_at,
@@ -2050,6 +2085,12 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         train_at,
         capture_after_at,
         film_at,
+        launch_at,
+        launch_after_at,
+        c4_at,
+        c4_after_at,
+        attack_at,
+        attack_after_at,
     ];
     let head = match starts.iter().flatten().copied().min() {
         Some(index) => &value[..index],
@@ -2109,6 +2150,56 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         let every: u64 = every.parse().context("trigger trace -film interval")?;
         ensure!(every > 0, "trigger trace -film interval must be positive");
         orders.film_every = Some(every);
+    }
+    if let Some(index) = launch_at {
+        // A marker can start inside another marker's text ("-launch-" ends
+        // with the hyphen "-c4-" starts with), so the slice is read through
+        // `get`: an outside plan must not panic here.
+        let launch = value
+            .get(index + "-launch-".len()..end_of(index))
+            .context("trigger trace -launch type and cell are missing")?;
+        let (name, cell) = launch
+            .split_once('-')
+            .context("trigger trace -launch requires a type and cell")?;
+        let name = movies::TraceTypeName::new(name)
+            .filter(|name| !name.as_str().is_empty())
+            .context("trigger trace -launch has an invalid type name")?;
+        orders.launch = Some((name, parse_trace_cell(cell, "-launch-")?));
+    }
+    if let Some(index) = launch_after_at {
+        let start = index + "-launch-at-".len();
+        let tick = value
+            .get(start..end_of(index))
+            .context("trigger trace -launch-at tick is missing")?;
+        orders.launch_after = Some(tick.parse().context("trigger trace -launch-at tick")?);
+    }
+    if let Some(index) = c4_at {
+        let start = index + "-c4-".len();
+        let cell = value
+            .get(start..end_of(index))
+            .context("trigger trace -c4 cell is missing")?;
+        orders.c4 = Some(parse_trace_cell(cell, "-c4-")?);
+    }
+    if let Some(index) = c4_after_at {
+        let start = index + "-c4-at-".len();
+        let tick = value
+            .get(start..end_of(index))
+            .context("trigger trace -c4-at tick is missing")?;
+        orders.c4_after = Some(tick.parse().context("trigger trace -c4-at tick")?);
+    }
+    if let Some(index) = attack_at {
+        let start = index + "-attack-".len();
+        let cells = value
+            .get(start..end_of(index))
+            .context("trigger trace -attack cells are missing")?;
+        orders.attack = Some(parse_trace_attack_cells(cells)?);
+    }
+    if let Some(index) = attack_after_at {
+        let start = index + "-attack-at-".len();
+        let tick = value
+            .get(start..end_of(index))
+            .context("trigger trace -attack-at tick is missing")?;
+        orders.attack_after = Some(tick.parse().context("trigger trace -attack-at tick")?);
     }
     Ok((head, orders))
 }
@@ -2196,6 +2287,23 @@ fn parse_trace_capture_cells(cells: &str) -> Result<(TraceCaptureCells, u8)> {
         count += 1;
     }
     ensure!(count > 0, "trigger trace -capture names no cell");
+    Ok((parsed, count as u8))
+}
+
+/// Read the `-attack-<X>-<Y>[,<X>-<Y>...]` enemy building cells.
+fn parse_trace_attack_cells(cells: &str) -> Result<(TraceAttackCells, u8)> {
+    let mut parsed: TraceAttackCells = [(0u16, 0u16); MAX_TRACE_ATTACK_CELLS];
+    let mut count = 0usize;
+    for cell in cells.split(',') {
+        ensure!(
+            count < MAX_TRACE_ATTACK_CELLS,
+            "trigger trace -attack names at most {} cells",
+            MAX_TRACE_ATTACK_CELLS
+        );
+        parsed[count] = parse_trace_cell(cell, "-attack-")?;
+        count += 1;
+    }
+    ensure!(count > 0, "trigger trace -attack names no cell");
     Ok((parsed, count as u8))
 }
 
@@ -4627,6 +4735,62 @@ mod tests {
                 },
             ),
             (
+                "campaign-trigger-trace-ALL03UMD-tick-5000-launch-LightningStormSpecial-49-90-film-75",
+                CampaignSide::Allied,
+                "ALL03UMD.MAP",
+                5000,
+                movies::TraceOrders {
+                    launch: Some((
+                        movies::TraceTypeName::new("LightningStormSpecial").unwrap(),
+                        (49, 90),
+                    )),
+                    film_every: Some(75),
+                    ..movies::TraceOrders::default()
+                },
+            ),
+            (
+                // The launch and its delay are player orders too: the click
+                // waits for the delay and for the cameo to charge.
+                "campaign-trigger-trace-ALL03UMD-tick-5000-launch-at-1200-launch-LightningStormSpecial-49-90",
+                CampaignSide::Allied,
+                "ALL03UMD.MAP",
+                5000,
+                movies::TraceOrders {
+                    launch: Some((
+                        movies::TraceTypeName::new("LightningStormSpecial").unwrap(),
+                        (49, 90),
+                    )),
+                    launch_after: Some(1200),
+                    ..movies::TraceOrders::default()
+                },
+            ),
+            (
+                // The sabotage is a player order too: the cell names the
+                // building the C4 carrier plants the charge on.
+                "campaign-trigger-trace-ALL01UMD-tick-26000-c4-46-69",
+                CampaignSide::Allied,
+                "ALL01UMD.MAP",
+                26000,
+                movies::TraceOrders {
+                    c4: Some((46, 69)),
+                    ..movies::TraceOrders::default()
+                },
+            ),
+            (
+                // The sabotage order waits for its delay: a carrier that is
+                // still walking cannot take the order, so the order goes out
+                // once it stands still.
+                "campaign-trigger-trace-ALL01UMD-tick-26000-c4-at-16700-c4-46-69",
+                CampaignSide::Allied,
+                "ALL01UMD.MAP",
+                26000,
+                movies::TraceOrders {
+                    c4: Some((46, 69)),
+                    c4_after: Some(16700),
+                    ..movies::TraceOrders::default()
+                },
+            ),
+            (
                 // The screenshot interval is a player order as well: it names
                 // the pictures the run leaves of the same battle.
                 "campaign-trigger-trace-ALL01UMD-tick-18000-film-300",
@@ -4635,6 +4799,57 @@ mod tests {
                 18000,
                 movies::TraceOrders {
                     film_every: Some(300),
+                    ..movies::TraceOrders::default()
+                },
+            ),
+            (
+                // The attack is a player order too: the cell names the enemy
+                // building the player's units attack, and the delay waits
+                // until the force is in position.
+                "campaign-trigger-trace-SOV05UMD-tick-20000-attack-at-14000-attack-136-149",
+                CampaignSide::Soviet,
+                "SOV05UMD.MAP",
+                20000,
+                movies::TraceOrders {
+                    attack: Some((
+                        [
+                            (136, 149),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                        ],
+                        1,
+                    )),
+                    attack_after: Some(14000),
+                    ..movies::TraceOrders::default()
+                },
+            ),
+            (
+                // A plan that names several buildings shares the force
+                // between them, the way a player who drags a box over
+                // several buildings does.
+                "campaign-trigger-trace-SOV02SMD-tick-20000-attack-99-173,98-177",
+                CampaignSide::Soviet,
+                "SOV02SMD.MAP",
+                20000,
+                movies::TraceOrders {
+                    attack: Some((
+                        [
+                            (99, 173),
+                            (98, 177),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                            (0, 0),
+                        ],
+                        2,
+                    )),
                     ..movies::TraceOrders::default()
                 },
             ),
@@ -4674,6 +4889,16 @@ mod tests {
             "campaign-trigger-trace-ALL01UMD-tick-100-capture-after-abc",
             "campaign-trigger-trace-ALL01UMD-tick-100-film-abc",
             "campaign-trigger-trace-ALL01UMD-tick-100-film-0",
+            "campaign-trigger-trace-ALL03UMD-tick-100-launch--49-90",
+            "campaign-trigger-trace-ALL03UMD-tick-100-launch-LightningStormSpecial-49-65536",
+            "campaign-trigger-trace-ALL03UMD-tick-100-launch-at-abc",
+            "campaign-trigger-trace-ALL01UMD-tick-100-c4-46",
+            "campaign-trigger-trace-ALL01UMD-tick-100-c4-46-65536",
+            "campaign-trigger-trace-ALL01UMD-tick-100-c4-at-abc",
+            // A marker may start inside another marker's text: "-launch-"
+            // ends with the hyphen "-c4-" starts with. The plan is rejected,
+            // and the parser does not panic on it.
+            "campaign-trigger-trace-ALL01UMD-tick-100-launch-c4-46-69",
         ] {
             assert!(ShellCaptureCheckpoint::parse(invalid).is_err());
         }

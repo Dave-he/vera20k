@@ -20,20 +20,25 @@ pub type TraceCaptureCells = [(u16, u16); MAX_TRACE_CAPTURE_CELLS];
 /// How many capture cells a trigger trace may name.
 pub const MAX_TRACE_CAPTURE_CELLS: usize = 8;
 
+/// The enemy buildings a trigger trace may name, in the order it named them.
+pub type TraceAttackCells = [(u16, u16); MAX_TRACE_ATTACK_CELLS];
+
+/// How many enemy buildings a trigger trace may name.
+pub const MAX_TRACE_ATTACK_CELLS: usize = 8;
+
 /// The legs a trigger trace may name: the tick each starts on and its cell.
 pub type TraceLegs = [(u64, (u16, u16)); MAX_TRACE_LEGS];
 
 /// How many legs a trigger trace may name.
 pub const MAX_TRACE_LEGS: usize = 8;
 
-/// How many bytes a trained unit type name may hold.
-pub const TRACE_TYPE_NAME_MAX: usize = 16;
+/// How many bytes a unit or superweapon type name may hold.
+pub const TRACE_TYPE_NAME_MAX: usize = 24;
 
 /// How many unit types a trigger trace may train.
 pub const MAX_TRACE_TRAIN: usize = 4;
 
-/// A unit type name a trigger trace trains. The name is held inline, so the
-/// whole trace stays `Copy`.
+/// A registered type name held inline so the trace target stays `Copy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TraceTypeName {
     bytes: [u8; TRACE_TYPE_NAME_MAX],
@@ -116,10 +121,80 @@ pub struct TraceOrders {
     pub legs: Option<(TraceLegs, u8)>,
     /// The unit types the player trains and how many of each.
     pub train: TraceTrain,
+    /// A superweapon to launch at the given cell once its cameo can fire.
+    pub launch: Option<(TraceTypeName, (u16, u16))>,
+    /// The tick the launch order may first be issued on.
+    pub launch_after: Option<u64>,
+    /// The cell of the building the probe sabotages.
+    pub c4: Option<(u16, u16)>,
+    /// The tick the sabotage order may first be issued on.
+    pub c4_after: Option<u64>,
+    /// The cells of the enemy buildings the player's units attack.
+    pub attack: Option<(TraceAttackCells, u8)>,
+    /// The tick the attack order may first be issued on.
+    pub attack_after: Option<u64>,
     /// The tick the capture orders may first be issued on.
     pub capture_after: Option<u64>,
     /// The tick interval the retail screenshot key is pressed on.
     pub film_every: Option<u64>,
+}
+
+/// The trace's superweapon launch: the click it issued and what the
+/// simulation did with it.
+#[derive(Debug, Default, Clone)]
+struct TraceLaunch {
+    /// The tick the click was issued on.
+    issue_tick: Option<u64>,
+    /// The tick the trace first observed the charge differ from the read at
+    /// the issue tick. The trace cannot attribute that change to its own
+    /// click: a map trigger can reset the same superweapon.
+    charge_change_tick: Option<u64>,
+    /// Why the launch did not happen, when it did not.
+    refusal: Option<String>,
+    /// The charge the superweapon held when the click was issued.
+    charge_at_issue: Option<i32>,
+    /// Whether the superweapon was charged when the click was issued.
+    ready_at_issue: bool,
+    /// The charge the superweapon holds now.
+    charge_now: Option<i32>,
+    /// The rules section the click named, as the rules reader resolved it.
+    section: Option<String>,
+}
+
+/// One sabotage order queued through the ordinary player command path.
+struct C4Order {
+    /// The tick the order was first issued on.
+    tick: u64,
+    /// The tick the order was last issued on.
+    last_tick: u64,
+    /// The infantryman that carries the order.
+    planter: u64,
+    /// The building the charge goes on.
+    target: u64,
+    /// The cell the building stands on.
+    cell: (u16, u16),
+    /// The ticks the order was issued on, in order.
+    issues: Vec<u64>,
+}
+
+/// The player's attack order on the building the plan names.
+struct TraceAttack {
+    /// The tick the order was last issued on.
+    tick: u64,
+    /// The buildings the order names.
+    targets: Vec<TraceAttackTarget>,
+}
+
+/// One enemy building a trace order names.
+struct TraceAttackTarget {
+    /// The building the order names.
+    target: u64,
+    /// The cell the building stands on.
+    cell: (u16, u16),
+    /// The type name of the building.
+    target_type: Option<String>,
+    /// Units for which an attack command was accepted in this batch.
+    attackers: Vec<u64>,
 }
 
 /// One accepted capture order and how it ended.
@@ -379,6 +454,17 @@ pub(super) struct OpeningCapture {
     capture_in_flight: Vec<CaptureInFlight>,
     /// The units the plan trains and how many of each.
     train: Vec<(String, u32)>,
+    /// The trace's superweapon launch and what it did in the simulation.
+    launch: TraceLaunch,
+    c4_order: Option<C4Order>,
+    /// Why the sabotage order was not queued, when it was not.
+    c4_refusal: Option<String>,
+    /// The sabotage order's progress in the simulation: the carrier's
+    /// committed and queued missions, where it stands and what the target
+    /// building carries, sampled while the order is running.
+    c4_probe: Vec<Value>,
+    /// The player's attack order on the building the plan names.
+    attack_order: Option<TraceAttack>,
     /// The tick the capture orders may first be issued on.
     capture_after: Option<u64>,
     /// The tick interval the retail screenshot key is pressed on.
@@ -449,6 +535,11 @@ impl OpeningCapture {
             film_every,
             film_ticks: Vec::new(),
             train,
+            launch: TraceLaunch::default(),
+            c4_order: None,
+            c4_refusal: None,
+            c4_probe: Vec::new(),
+            attack_order: None,
             capture_probe: None,
             capture_log: Vec::new(),
             trigger_springs: Vec::new(),
@@ -659,11 +750,7 @@ impl OpeningCapture {
         }
         // The first simulation tick can publish the briefing's input lock.
         // Let it commit before the trace sends any player orders.
-        let capture = match &self.target {
-            OpeningTarget::TriggerTrace { orders, .. } => orders.capture,
-            _ => None,
-        };
-        if let OpeningTarget::TriggerTrace { .. } = self.target
+        if let OpeningTarget::TriggerTrace { orders, .. } = self.target
             && !locked
             && state
                 .match_state
@@ -671,15 +758,37 @@ impl OpeningCapture {
                 .runtime()
                 .is_some_and(|runtime| runtime.simulation.session().tick() > 0)
         {
+            if let Some(cell) = orders.c4 {
+                let tick = state
+                    .match_state
+                    .sim_runtime
+                    .runtime()
+                    .map(|runtime| runtime.simulation.session().tick());
+                if tick.is_some_and(|tick| tick >= orders.c4_after.unwrap_or(0)) {
+                    self.issue_trace_c4(state, cell)?;
+                    self.note_c4_progress(state);
+                }
+            }
             self.issue_trace_push_orders(state)?;
+            if let Some((cells, len)) = orders.attack {
+                let tick = state
+                    .match_state
+                    .sim_runtime
+                    .runtime()
+                    .map(|runtime| runtime.simulation.session().tick());
+                if tick.is_some_and(|tick| tick >= orders.attack_after.unwrap_or(0)) {
+                    self.issue_trace_attack(state, &cells[..len as usize])?;
+                }
+            }
             if !self.train.is_empty() {
                 for (type_id, count) in std::mem::take(&mut self.train) {
                     crate::app::input::commands::queue_build_by_type(state, &type_id, count);
                 }
             }
-            if let Some((cells, len)) = capture {
+            if let Some((cells, len)) = orders.capture {
                 self.issue_trace_capture(state, &cells[..len as usize])?;
             }
+            self.issue_trace_superweapon(state)?;
         }
         if matches!(
             self.target,
@@ -1197,7 +1306,7 @@ impl OpeningCapture {
         if self.group_orders.is_some() {
             return Ok(());
         }
-        let (tick, owner, ids) = armed_player_units(state, false)?;
+        let (tick, owner, ids) = player_group_units(state, false)?;
         if tick < 300 || ids.is_empty() {
             return Ok(());
         }
@@ -1256,7 +1365,15 @@ impl OpeningCapture {
             self.target,
             OpeningTarget::TriggerTrace { orders, .. } if orders.capture.is_some()
         );
-        let (tick, owner, ids) = armed_player_units(state, reserve_engineers)?;
+        let (tick, owner, mut ids) = player_group_units(state, reserve_engineers)?;
+        if let Some(order) = &self.c4_order
+            && self.c4_carrier_is_planting(state, order)
+        {
+            // Refreshing the group's attack-move would cancel the planter's
+            // order. The carrier rejoins the group once its sabotage is no
+            // longer the mission it holds.
+            ids.retain(|&id| id != order.planter);
+        }
         let Some(cell) = self.trace_destination(tick) else {
             return Ok(());
         };
@@ -1334,6 +1451,460 @@ impl OpeningCapture {
             .filter(|(at, _)| *at <= tick)
             .last()
             .map(|(_, cell)| *cell)
+    }
+
+    fn issue_trace_superweapon(&mut self, state: &mut AppState) -> Result<()> {
+        use crate::app::input::commands::{
+            PlaceAction, queue_super_weapon_click, special_place_type,
+        };
+        use crate::sim::superweapon::superweapon_views_for_owner;
+
+        let OpeningTarget::TriggerTrace { orders, .. } = self.target else {
+            return Ok(());
+        };
+        let Some((name, cell)) = orders.launch else {
+            return Ok(());
+        };
+        let runtime = state
+            .match_state
+            .sim_runtime
+            .runtime()
+            .context("campaign runtime")?;
+        let sim = &runtime.simulation;
+        let rules = &runtime.resources.rules;
+        let owner = sim.session().current_house().context("campaign player")?;
+        let requested = name.as_str();
+        // The rules reader resolves a section name without regard to case, so
+        // the trace's own comparison follows it.
+        let Some(sw_type) = rules.super_weapon(requested) else {
+            self.launch.refusal = Some(format!("unknown superweapon {requested}"));
+            return Ok(());
+        };
+        let views = superweapon_views_for_owner(sim, rules, &owner);
+        let Some(view) = views.iter().find(|view| {
+            sim.interner()
+                .resolve(view.type_id)
+                .eq_ignore_ascii_case(requested)
+        }) else {
+            if self.launch.issue_tick.is_none() {
+                self.launch.refusal =
+                    Some("the player has no active superweapon of this type".into());
+            }
+            return Ok(());
+        };
+        let type_id = view.type_id;
+        let section = sim.interner().resolve(type_id).to_owned();
+        // The charge timer the house holds for this super, read through the
+        // shared projection the sidebar draws from.
+        let timer = crate::sim::superweapon::super_timer_views(sim, rules)
+            .into_iter()
+            .find(|timer| timer.owner() == owner && timer.sw_type() == type_id);
+        let charge = timer.map(|timer| timer.frames_left());
+        let ready = view.is_ready;
+        if self.launch.issue_tick.is_some() {
+            // Observe charge changes separately from queuing the click.
+            // A stock ClickFire restarts the timer at `0x006CBA72..0x006CBB8A`.
+            self.launch.charge_now = charge;
+            if self.launch.charge_change_tick.is_none()
+                && (self
+                    .launch
+                    .charge_at_issue
+                    .is_some_and(|before| charge.is_some_and(|now| now > before))
+                    || (self.launch.ready_at_issue && !ready))
+            {
+                self.launch.charge_change_tick = Some(sim.session().tick());
+            }
+            return Ok(());
+        }
+        let tick = sim.session().tick();
+        if orders.launch_after.is_some_and(|after| tick < after) {
+            self.launch.refusal = Some("waiting for the requested tick".into());
+            return Ok(());
+        }
+        if !view.can_fire || !view.is_online || !view.sidebar_enabled() {
+            self.launch.refusal = Some("sidebar cameo is unavailable".into());
+            return Ok(());
+        }
+        if !i16::try_from(cell.0)
+            .ok()
+            .zip(i16::try_from(cell.1).ok())
+            .is_some_and(|cell| sim.map_cell_in_bounds(cell))
+        {
+            self.launch.refusal = Some(format!("target cell {cell:?} is off the map"));
+            return Ok(());
+        }
+        let action = PlaceAction::Stock(sw_type.action.as_deref().unwrap_or("None"));
+        if !special_place_type(rules, &section, action)
+            .is_some_and(|resolved| resolved.eq_ignore_ascii_case(&section))
+        {
+            self.launch.refusal =
+                Some("the stock click resolves to a different rule section".into());
+            return Ok(());
+        }
+        // The tactical click's pointer gate (`0x006CEF80`) admits a Force
+        // Shield only over an allied Building. The trace clicks a cell, so
+        // the building on that cell is what the gate reads.
+        if !crate::app::input::commands::super_weapon_cell_target_is_valid(state, &section, cell) {
+            self.launch.refusal = Some("the type's pointer gate refuses this target".into());
+            return Ok(());
+        }
+        let owner = sim.interner().resolve(owner).to_owned();
+        if queue_super_weapon_click(state, &owner, type_id, cell).is_some() {
+            self.launch.issue_tick = Some(tick);
+            self.launch.charge_at_issue = charge;
+            self.launch.section = Some(section);
+            self.launch.ready_at_issue = ready;
+            self.launch.refusal = None;
+        } else {
+            self.launch.refusal = Some("the input queue refused the click".into());
+        }
+        Ok(())
+    }
+
+    /// Whether the C4 carrier still holds the sabotage order. The order is
+    /// the carrier's mission 17 (`0x004C71F6`), which the simulation gives
+    /// it when the queued command runs. Until then the command is still in
+    /// the queue, and a marching order issued after it would cancel it, so
+    /// the carrier stays out of the group for the queueing tick and the two
+    /// after it. Once the mission is another one the order is over, refused
+    /// or finished, and the carrier may march with the group again.
+    fn c4_carrier_is_planting(&self, state: &AppState, order: &C4Order) -> bool {
+        use crate::sim::mission::MissionType;
+        let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+            return false;
+        };
+        let tick = runtime.simulation.session().tick();
+        if tick <= order.last_tick + 2 {
+            return true;
+        }
+        runtime
+            .simulation
+            .entities()
+            .get(order.planter)
+            .is_some_and(|entity| {
+                entity.mission.effective().raw() == MissionType::Sabotage as i32
+                    // A charge still queued behind the carrier's own march is
+                    // the carrier's order too: the group's attack-move would
+                    // replace it.
+                    || entity.mission.queued().raw() == MissionType::Sabotage as i32
+            })
+    }
+
+    /// Queue the same Sabotage (mission 17) order as the building click at
+    /// `0x004D7788`. The order itself comes from the ordinary click path, so
+    /// it is refused where the click would refuse it: a building that cannot
+    /// be C4'd, one that is invisible, and a friendly one that would need the
+    /// force-fire modifier. The simulation owns walking, planting and
+    /// detonation.
+    ///
+    /// The order is a queued mission: the click reaches
+    /// `MissionClass::Queue_Mission @ 0x005B35E0` with the literal 0, so the
+    /// queued selector is written without a promotion, and the carrier takes
+    /// it when it stands still and the per-object AI promotes the queue.
+    /// `InfantryClass::Enter_Idle_Mode @ 0x0051CBA0` assigns Guard or Move
+    /// over a queued mission when the carrier's current mission ends, so an
+    /// order given to a carrier that is still walking is lost with that
+    /// mission. A carrier that already guards keeps the queued sabotage: that
+    /// arm returns without queueing anything.
+    fn issue_trace_c4(&mut self, state: &mut AppState, cell: (u16, u16)) -> Result<()> {
+        use crate::map::entities::EntityCategory;
+        use crate::sim::movement::locomotor::MovementLayer;
+
+        /// The click a player repeats: the order is given again once the
+        /// charge's own period is over, so a charge that was lost with the
+        /// mission it was queued behind is given again.
+        const C4_REPEAT_TICKS: u64 = 150;
+        let runtime = state
+            .match_state
+            .sim_runtime
+            .runtime()
+            .context("campaign runtime")?;
+        let tick = runtime.simulation.session().tick();
+        if let Some(order) = &self.c4_order
+            && tick < order.last_tick + C4_REPEAT_TICKS
+        {
+            return Ok(());
+        }
+        let sim = &runtime.simulation;
+        let rules = &runtime.resources.rules;
+        let player = sim.session().current_house().context("campaign player")?;
+        let Some((planter, _)) = sim.entities().iter_sorted().find(|(_, entity)| {
+            entity.is_ai_alive()
+                && !entity.lifecycle.in_limbo()
+                && entity.owner() == player
+                && entity.category() == EntityCategory::Infantry
+                && rules
+                    .object(sim.interner().resolve(entity.type_ref()))
+                    .is_some_and(|object| object.c4)
+        }) else {
+            return Ok(());
+        };
+        let Some(target) = sim
+            .occupancy()
+            .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground)
+            .filter(|&id| {
+                sim.entities()
+                    .get(id)
+                    .is_some_and(|entity| entity.is_ai_alive())
+            })
+        else {
+            return Ok(());
+        };
+        let owner = sim.interner().resolve(player).to_owned();
+        let Some(command @ crate::sim::command::Command::PlantC4 { .. }) =
+            crate::app::input::commands::normal_object_order(state, planter, target)
+        else {
+            self.c4_refusal =
+                Some("the ordinary click would not order a sabotage on this building".into());
+            return Ok(());
+        };
+        if crate::app::input::commands::try_schedule_command(state, &owner, command).is_some() {
+            match &mut self.c4_order {
+                Some(order) => {
+                    order.last_tick = tick;
+                    // A carrier that died is replaced by the next one the
+                    // plan finds, so the order follows the carrier that
+                    // holds it now.
+                    order.planter = planter;
+                    order.target = target;
+                    order.cell = cell;
+                    order.issues.push(tick);
+                }
+                None => {
+                    self.c4_order = Some(C4Order {
+                        tick,
+                        last_tick: tick,
+                        planter,
+                        target,
+                        cell,
+                        issues: vec![tick],
+                    });
+                }
+            }
+            self.c4_refusal = None;
+        } else {
+            self.c4_refusal = Some("the input queue refused the order".into());
+        }
+        Ok(())
+    }
+
+    /// Sample the sabotage order's progress in the simulation.
+    ///
+    /// The order's own state lives in the simulation: the carrier's
+    /// committed and queued missions, the destination it walks to, and the
+    /// charge the building carries once it is planted. A sample every
+    /// `C4_PROBE_INTERVAL` ticks shows whether the order was admitted at
+    /// all, when it commenced, and what stopped it afterwards.
+    fn note_c4_progress(&mut self, state: &AppState) {
+        const C4_PROBE_INTERVAL: u64 = 10;
+        /// The window right after the order is sampled every tick: the
+        /// admission of the order and the frame it is lost on are both
+        /// inside it.
+        const C4_PROBE_DENSE_TICKS: u64 = 120;
+        /// The window right after a repeated order is sampled every tick as
+        /// well: a repeated order is a fresh admission.
+        const C4_PROBE_REPEAT_DENSE_TICKS: u64 = 30;
+        const C4_PROBE_SAMPLES: usize = 1200;
+        let Some(order) = self.c4_order.as_ref() else {
+            return;
+        };
+        if self.c4_probe.len() >= C4_PROBE_SAMPLES {
+            return;
+        }
+        let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let sim = &runtime.simulation;
+        let tick = sim.session().tick();
+        if tick < order.tick {
+            return;
+        }
+        let since = tick - order.tick;
+        let since_last = tick.saturating_sub(order.last_tick);
+        let interval = if since < C4_PROBE_DENSE_TICKS || since_last < C4_PROBE_REPEAT_DENSE_TICKS {
+            1
+        } else {
+            C4_PROBE_INTERVAL
+        };
+        if since % interval != 0 {
+            return;
+        }
+        let planter = sim.entities().get(order.planter);
+        let target = sim.entities().get(order.target);
+        let rules = &runtime.resources.rules;
+        let planter_type = planter.map(|entity| {
+            let name = sim.interner().resolve(entity.type_ref()).to_owned();
+            let object = rules.object(&name);
+            json!({
+                "name": name,
+                "c4": object.is_some_and(|object| object.c4),
+                "owner": sim.interner().resolve(entity.owner()).to_owned(),
+            })
+        });
+        let target_type = target.map(|entity| {
+            let name = sim.interner().resolve(entity.type_ref()).to_owned();
+            let object = rules.object(&name);
+            json!({
+                "name": name,
+                "can_c4": object.is_some_and(|object| object.can_c4),
+                "invisible": object.is_some_and(|object| object.invisible_in_game),
+                "owner": sim.interner().resolve(entity.owner()).to_owned(),
+            })
+        });
+        self.c4_probe.push(json!({
+            "tick": tick,
+            "planter": planter.map(|entity| json!({
+                "cell": [entity.position.rx(), entity.position.ry()],
+                "health": entity.health.current(),
+                "alive": entity.is_ai_alive(),
+                "current": entity.mission.current().raw(),
+                "queued": entity.mission.queued().raw(),
+                "suspended": entity.mission.suspended().raw(),
+                "nav_com": entity.navigation.nav_com(),
+                "attack_target": entity.attack_target.target(),
+                "doing": entity.infantry_deploy_doing(),
+            })),
+            "planter_id": order.planter,
+            "target_id": order.target,
+            "planter_type": planter_type,
+            "target": target.map(|entity| json!({
+                "alive": entity.is_ai_alive(),
+                "health": entity.health.current(),
+            })),
+            "target_type": target_type,
+        }));
+    }
+
+    /// Order the player's units to attack the buildings on the named cells.
+    ///
+    /// The order is the ordinary object click's `Command::Attack`, the same
+    /// one the naval orders use: native lets a player name any enemy
+    /// building, while the passive scan that finds a target on its own
+    /// (`Greatest_Threat`) never offers an unarmed one. The units that
+    /// already hold the order are left alone, so the trace repeats only the
+    /// click a player repeats.
+    ///
+    /// Distribute the armed group across surviving target buildings. Resolve
+    /// each order through the ordinary object action and reserve the current
+    /// sabotage carrier, whose queued mission would be replaced by Attack.
+    fn issue_trace_attack(&mut self, state: &mut AppState, cells: &[(u16, u16)]) -> Result<()> {
+        use crate::sim::combat::TargetKind;
+        use crate::sim::command::Command;
+        use crate::sim::movement::locomotor::MovementLayer;
+
+        // The click a player repeats: the order is given again once the
+        // march's period is over, not every frame.
+        const ATTACK_REPEAT_TICKS: u64 = 900;
+        let tick = state
+            .match_state
+            .sim_runtime
+            .runtime()
+            .context("campaign runtime")?
+            .simulation
+            .session()
+            .tick();
+        let (owner, targets, ids) = {
+            let runtime = state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .context("campaign runtime")?;
+            let sim = &runtime.simulation;
+            let mut targets = Vec::new();
+            for &cell in cells {
+                let Some(target) = sim
+                    .occupancy()
+                    .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground)
+                    .filter(|&id| {
+                        sim.entities()
+                            .get(id)
+                            .is_some_and(|entity| entity.is_ai_alive())
+                    })
+                else {
+                    continue;
+                };
+                let target_type = sim
+                    .entities()
+                    .get(target)
+                    .map(|entity| sim.interner().resolve(entity.type_ref()).to_owned());
+                targets.push((target, cell, target_type));
+            }
+            if targets.is_empty() {
+                return Ok(());
+            }
+            let (_, owner, ids) = player_group_units(state, false)?;
+            (owner, targets, ids)
+        };
+        if let Some(order) = &self.attack_order
+            && order
+                .targets
+                .iter()
+                .map(|target| target.target)
+                .eq(targets.iter().map(|target| target.0))
+            && tick < order.tick + ATTACK_REPEAT_TICKS
+        {
+            return Ok(());
+        }
+        // The carrier of a sabotage order keeps it: the attack mission would
+        // replace the queued Sabotage.
+        let planter = self
+            .c4_order
+            .as_ref()
+            .filter(|order| self.c4_carrier_is_planting(state, order))
+            .map(|order| order.planter);
+        let mut attackers = vec![Vec::new(); targets.len()];
+        for (index, id) in ids
+            .into_iter()
+            .filter(|id| Some(*id) != planter)
+            .enumerate()
+        {
+            let slot = index % targets.len();
+            let target = targets[slot].0;
+            let holds = {
+                let runtime = state
+                    .match_state
+                    .sim_runtime
+                    .runtime()
+                    .context("campaign runtime")?;
+                runtime.simulation.entities().get(id).is_some_and(|entity| {
+                    let attack = MissionId::from_known(MissionType::Attack);
+                    let queued = entity.mission.queued();
+                    (queued == attack
+                        || (queued == MissionId::NONE && entity.mission.effective() == attack))
+                        && entity.attack_target.target() == Some(TargetKind::Entity(target))
+                })
+            };
+            if holds {
+                continue;
+            }
+            let Some(command @ Command::Attack { .. }) =
+                crate::app::input::commands::normal_object_order(state, id, target)
+            else {
+                continue;
+            };
+            if crate::app::input::commands::try_schedule_command(state, &owner, command).is_some() {
+                attackers[slot].push(id);
+            }
+        }
+        if attackers.iter().all(|attackers| attackers.is_empty()) {
+            return Ok(());
+        }
+        self.attack_order = Some(TraceAttack {
+            tick,
+            targets: targets
+                .into_iter()
+                .zip(attackers)
+                .map(
+                    |((target, cell, target_type), attackers)| TraceAttackTarget {
+                        target,
+                        cell,
+                        target_type,
+                        attackers,
+                    },
+                )
+                .collect(),
+        });
+        Ok(())
     }
 
     fn issue_trace_capture(&mut self, state: &mut AppState, cells: &[(u16, u16)]) -> Result<()> {
@@ -1799,6 +2370,94 @@ impl OpeningCapture {
         if !self.capture_log.is_empty() {
             receipt["capture_log"] = json!(self.capture_log);
         }
+        if let OpeningTarget::TriggerTrace { orders, .. } = self.target
+            && let Some((name, cell)) = orders.launch
+        {
+            // The status says what the trace did, not what the simulation
+            // made of it: a charge that differs from the read at the issue
+            // tick is an observation, and another trigger can reset the same
+            // superweapon.
+            let status = if self.launch.issue_tick.is_some() {
+                "issued"
+            } else {
+                "not-launched"
+            };
+            receipt["superweapon_launch"] = json!({
+                "type": name.as_str(),
+                "section": self.launch.section,
+                "cell": cell,
+                "status": status,
+                "issue_tick": self.launch.issue_tick,
+                "charge_changed_tick": self.launch.charge_change_tick,
+                "charge_at_issue": self.launch.charge_at_issue,
+                "charge_now": self.launch.charge_now,
+                "refusal": self.launch.refusal,
+            });
+        }
+        if let OpeningTarget::TriggerTrace { orders, .. } = self.target
+            && let Some(cell) = orders.c4
+        {
+            let sim = &state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .context("campaign runtime")?
+                .simulation;
+            receipt["c4_order"] = self.c4_order.as_ref().map_or_else(
+                || {
+                    json!({
+                        "cell": cell,
+                        "issue_tick": null,
+                        "refusal": self.c4_refusal,
+                    })
+                },
+                |order| {
+                    let planter = sim.entities().get(order.planter);
+                    let target = sim.entities().get(order.target);
+                    json!({
+                        "cell": order.cell,
+                        "issue_tick": order.tick,
+                        "issue_ticks": order.issues,
+                        "planter_id": order.planter,
+                        "planter": planter.map(|entity| json!({
+                            "type": sim.interner().resolve(entity.type_ref()),
+                            "cell": [entity.position.rx(), entity.position.ry()],
+                            "health": entity.health.current(),
+                            "mission": format!("{:?}", entity.mission.current()),
+                        })),
+                        "target_id": order.target,
+                        "target_type": target
+                            .map(|entity| sim.interner().resolve(entity.type_ref())),
+                        "target_alive": target.is_some_and(|entity| entity.is_ai_alive()),
+                        "target_health": target.map(|entity| entity.health.current()),
+                        "refusal": self.c4_refusal,
+                    })
+                },
+            );
+            if !self.c4_probe.is_empty() {
+                receipt["c4_probe"] = json!(self.c4_probe);
+            }
+        }
+        if let OpeningTarget::TriggerTrace { orders, .. } = self.target
+            && let Some((cells, len)) = orders.attack
+        {
+            let cells = &cells[..len as usize];
+            receipt["attack_order"] = self.attack_order.as_ref().map_or_else(
+                || json!({"cells": cells, "issue_tick": null, "targets": []}),
+                |order| {
+                    json!({
+                        "cells": cells,
+                        "issue_tick": order.tick,
+                        "targets": order.targets.iter().map(|target| json!({
+                            "cell": target.cell,
+                            "target_id": target.target,
+                            "target_type": target.target_type,
+                            "attackers": target.attackers,
+                        })).collect::<Vec<_>>(),
+                    })
+                },
+            );
+        }
         if !self.film_ticks.is_empty() {
             receipt["film_ticks"] = json!(self.film_ticks);
         }
@@ -2139,9 +2798,11 @@ fn probe_unlocked_mouse_edges(state: &mut AppState) -> Result<Value> {
         "camera_request_committed": false}))
 }
 
-/// The current tick, the player's House name and the armed, active, on-map
-/// units a player would send: no buildings, harvesters or unarmed units.
-fn armed_player_units(
+/// The current tick, the player's House name and the active, on-map units a
+/// player would send: no buildings or harvesters, and no unarmed unit except
+/// the demolition carrier, which carries no weapon but takes the plan's
+/// orders like any other of the player's men.
+fn player_group_units(
     state: &AppState,
     reserve_engineers: bool,
 ) -> Result<(u64, String, Vec<u64>)> {
@@ -2164,14 +2825,19 @@ fn armed_player_units(
                 && actor.category() != crate::map::entities::EntityCategory::Structure
                 && !object.resource_gatherer
                 && !(reserve_engineers && object.engineer)
-                && crate::sim::combat::combat_weapon::is_armed(
+                && (crate::sim::combat::combat_weapon::is_armed(
                     actor,
                     object,
                     sim.entities(),
                     rules,
                     sim.interner(),
-                ))
-            .then_some(id)
+                )
+                    // A demolition carrier has no weapon, so the armed test
+                    // alone drops the one man who carries the plan's charge.
+                    // He marches with the rest: the march and the plant are
+                    // the same player's orders.
+                    || object.c4))
+                .then_some(id)
         })
         .collect();
     Ok((

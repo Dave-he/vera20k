@@ -649,7 +649,9 @@ pub(crate) fn launch_super_weapon_at_cell(
         return;
     };
     let sw_type_id = intern_in_sim(state, section);
-    queue_super_weapon_click(state, &owner, sw_type_id, (rx, ry));
+    if queue_super_weapon_click(state, &owner, sw_type_id, (rx, ry)).is_none() {
+        return;
+    }
     log::info!(
         "SuperWeapon launch queued: owner={} section={} cell=({}, {}) issue_frame=current",
         owner,
@@ -666,20 +668,64 @@ pub(crate) fn queue_super_weapon_click(
     owner: &str,
     sw_type_id: InternedId,
     cell: (u16, u16),
-) {
-    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
-        return;
-    };
+) -> Option<u64> {
+    let runtime = state.match_state.sim_runtime.runtime()?;
     let sim = &runtime.simulation;
-    let Some(owner_id) = sim.interner().get(owner) else {
-        return;
+    let owner_id = sim.interner().get(owner)?;
+    let command =
+        super_weapon_click_command(sim, &runtime.resources.rules, owner_id, sw_type_id, cell)?;
+    try_schedule_command(state, owner, command)
+}
+
+/// Resolve the same order as an unmodified tactical object click.
+pub(crate) fn normal_object_order(
+    state: &AppState,
+    attacker_id: u64,
+    target_id: u64,
+) -> Option<Command> {
+    let runtime = state.match_state.sim_runtime.runtime()?;
+    let sim = &runtime.simulation;
+    crate::app::input::context_order::normal_object_order(
+        sim,
+        &runtime.resources.rules,
+        sim.session().current_house()?,
+        state.match_state.input.queued_order_mode,
+        attacker_id,
+        target_id,
+    )
+}
+
+/// Apply the tactical pointer gate at the projected center of a plan cell.
+pub(crate) fn super_weapon_cell_target_is_valid(
+    state: &AppState,
+    section: &str,
+    cell: (u16, u16),
+) -> bool {
+    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+        return true;
     };
-    let Some(command) =
-        super_weapon_click_command(sim, &runtime.resources.rules, owner_id, sw_type_id, cell)
+    let Some(sw) = runtime.resources.rules.super_weapon(section) else {
+        return true;
+    };
+    if sw.kind != crate::rules::superweapon_type::SuperWeaponKind::ForceShield {
+        return true;
+    }
+    let Some(viewer) =
+        preferred_local_owner(state).and_then(|owner| runtime.simulation.interner().get(&owner))
     else {
-        return;
+        return false;
     };
-    try_schedule_command(state, owner, command);
+    let level = state
+        .resolved_terrain()
+        .and_then(|terrain| terrain.cell(cell.0, cell.1))
+        .map_or(0, |cell| cell.level);
+    let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
+    super_weapon_pointer_target_is_valid(
+        &runtime.simulation,
+        viewer,
+        sw.kind,
+        visible_object_under_point(state, x, y),
+    )
 }
 
 fn super_weapon_click_command(

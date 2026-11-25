@@ -15,13 +15,11 @@ use crate::app::input::entity_pick::HoverObject;
 use crate::app::input::entity_pick::HoverTargetKindWithId;
 #[cfg(test)]
 use crate::app::types::HoverTargetKind;
-#[cfg(test)]
 use crate::app::types::OrderMode;
 #[cfg(test)]
 use crate::map::entities::EntityCategory;
 #[cfg(test)]
 use crate::sim::combat::TargetKind;
-#[cfg(test)]
 use crate::sim::command::Command;
 #[cfg(test)]
 use crate::sim::command::CommandEnvelope;
@@ -121,9 +119,9 @@ pub(crate) use action::attack_action;
 use action::attack_action_with;
 pub(super) use action::ctrl_forces_attack_rung;
 pub(super) use action::healer_guards_itself;
-pub(super) use action::healer_supports_over_terrain;
 pub(super) use action::healer_object_action;
 use action::healer_object_action_with;
+pub(super) use action::healer_supports_over_terrain;
 pub(super) use action::infantry_arm_attacks;
 use action::infantry_arm_attacks_with;
 pub(super) use action::object_action_answers_friendly;
@@ -143,9 +141,9 @@ use building::building_selection_click;
 use building::selected_rally_producer_ids;
 pub(super) use click_command::ObjectKeyAction;
 use click_command::attack_support_command;
-use click_command::healer_terrain_key_order;
 pub(super) use click_command::cell_guard_area_action;
 use click_command::cell_guard_area_action_with;
+use click_command::healer_terrain_key_order;
 use click_command::cell_harvest_order;
 use click_command::entity_can_attack_move;
 use click_command::guard_area_admitted;
@@ -206,10 +204,10 @@ use queue::LeftRelease;
 use queue::ReleaseAction;
 #[cfg(test)]
 use queue::berserk_selection_click;
-#[cfg(test)]
-use queue::{HeadRelease, head_release};
 use queue::left_release;
 pub(crate) use queue::{ContextClick, try_queue_context_order};
+#[cfg(test)]
+use queue::{HeadRelease, head_release};
 pub(super) use self_click::AresDeactivatedAction;
 pub(super) use self_click::ares_deactivated_action;
 pub(super) use self_click::ares_emp_deployer_refuses_itself;
@@ -220,6 +218,32 @@ use self_click::lone_self_healer_guard;
 pub(super) use self_click::self_answers_no_deploy;
 pub(super) use self_click::self_click_command;
 pub(super) use self_click::self_detonates;
+
+/// Resolve a normal tactical object click for a caller naming both objects.
+/// FootClass::ClickedAction (0x004D7788) uses the infantry's What_Action
+/// (0x0051E9F1) for sabotage. The attack rung (0x006FFEC0) checks alliances.
+pub(crate) fn normal_object_order(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    issuing_house: InternedId,
+    order_mode: OrderMode,
+    attacker_id: u64,
+    target_id: u64,
+) -> Option<Command> {
+    object_attack_click_command_with(
+        sim,
+        &sim.control_projection(),
+        rules,
+        rules.overlay_registry(),
+        issuing_house,
+        order_mode,
+        OrderModifier::Normal,
+        false,
+        false,
+        attacker_id,
+        target_id,
+    )
+}
 
 #[cfg(all(test, tests_app_input_a_c))]
 #[path = "building_redeploy_tests.rs"]

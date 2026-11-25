@@ -17,10 +17,12 @@ pub(crate) use lan::{LAN_CHECKPOINTS, LanTarget};
 mod wol;
 pub(crate) use wol::{WOL_CHECKPOINTS, WolTarget};
 mod opening;
+pub(super) use opening::MAX_TRACE_ATTACK_CELLS;
 pub(super) use opening::MAX_TRACE_CAPTURE_CELLS;
 pub(super) use opening::MAX_TRACE_LEGS;
 pub(super) use opening::MAX_TRACE_TRAIN;
 pub(crate) use opening::OpeningTarget;
+pub(super) use opening::TraceAttackCells;
 pub(super) use opening::TraceCaptureCells;
 pub(super) use opening::TraceLegs;
 pub(super) use opening::TraceOrders;
@@ -2370,6 +2372,19 @@ fn installed_campaign_runtime_receipt(state: &AppState) -> Result<Value> {
         })
     };
     let rules = &runtime.resources.rules;
+    // The player's own production strip: what its factories hold and what
+    // their queues carry. A head that reads "Done" is a finished product the
+    // factory has not released yet.
+    let production: Vec<_> =
+        crate::sim::production::queue_view_for_owner(sim, rules, sim.interner().resolve(current))
+            .into_iter()
+            .map(|item| {
+                json!({"type": sim.interner().resolve(item.type_id),
+            "name": item.display_name,
+            "category": format!("{:?}", item.queue_category),
+            "state": format!("{:?}", item.state)})
+            })
+            .collect();
     let player_buildings: Vec<_> = sim.entities().iter_sorted().filter_map(|(id, entity)| {
         (entity.owner() == current && entity.category() == crate::map::entities::EntityCategory::Structure)
             .then(|| json!({
@@ -2421,6 +2436,7 @@ fn installed_campaign_runtime_receipt(state: &AppState) -> Result<Value> {
             "save_title_utf16": state.match_state.campaign_names.save_title_units(),
             "save_title": state.match_state.campaign_names.save_title()},
         "player_buildings": player_buildings,
+        "production": production,
         "scalar_difficulty_order": ["Firepower", "Groundspeed", "Airspeed", "Armor", "ROF", "Cost", "BuildTime", "RepairDelay", "BuildDelay"],
         "native_identity_cursor": sim.native_identity_cursor(),
         "rng": {"main": rng_receipt(&rng.main), "scenario": rng_receipt(&rng.scenario), "mapgen": rng_receipt(&rng.mapgen)},
