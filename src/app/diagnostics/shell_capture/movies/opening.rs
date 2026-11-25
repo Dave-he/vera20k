@@ -171,8 +171,8 @@ struct C4Order {
     target: u64,
     /// The cell the building stands on.
     cell: (u16, u16),
-    /// The ticks the order was issued on, in order.
-    issues: Vec<u64>,
+    /// Each enqueue and the objects named by that order.
+    issues: Vec<(u64, u64, u64)>,
 }
 
 /// The player's attack order on the building the plan names.
@@ -466,6 +466,9 @@ pub(super) struct OpeningCapture {
     film_every: Option<u64>,
     /// The ticks a screenshot was requested on.
     film_ticks: Vec<u64>,
+    /// What the click picks at every cell the plan names, and why the
+    /// attack order was not issued there.
+    attack_probe: Vec<Value>,
     /// The tick the capture orders may first be issued on.
     capture_after: Option<u64>,
     /// What the capture probe last saw: the named cells, their buildings,
@@ -537,6 +540,7 @@ impl OpeningCapture {
             attack_order: None,
             film_every,
             film_ticks: Vec::new(),
+            attack_probe: Vec::new(),
             capture_probe: None,
             capture_log: Vec::new(),
             trigger_springs: Vec::new(),
@@ -1756,6 +1760,19 @@ impl OpeningCapture {
             // longer the mission it holds.
             ids.retain(|&id| id != order.planter);
         }
+        if let Some(order) = &self.attack_order
+            && let Some(runtime) = match_state.sim_runtime.runtime()
+        {
+            ids.retain(|&id| {
+                let sim = &runtime.simulation;
+                !order.targets.iter().any(|target| {
+                    sim.entities()
+                        .get(target.target)
+                        .is_some_and(|entity| entity.is_ai_alive())
+                        && holds_building_attack(sim, id, target.target)
+                })
+            });
+        }
         let Some(cell) = self.trace_destination(tick) else {
             return Ok(());
         };
@@ -2016,15 +2033,37 @@ impl OpeningCapture {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
         let player = sim.session().current_house().context("campaign player")?;
-        let Some((planter, _)) = sim.entities().iter_sorted().find(|(_, entity)| {
-            entity.is_ai_alive()
+        // The carrier of a sabotage order must be free: an order that
+        // replaces a queued one or a walk in flight is not the click a
+        // player makes.
+        let mut refusal = "the player has no free sabotage carrier";
+        let mut carrier = None;
+        for (id, entity) in sim.entities().iter_sorted() {
+            if !(entity.is_ai_alive()
                 && !entity.lifecycle.in_limbo()
                 && entity.owner() == player
                 && entity.category() == EntityCategory::Infantry
                 && rules
                     .object(sim.interner().resolve(entity.type_ref()))
-                    .is_some_and(|object| object.c4)
-        }) else {
+                    .is_some_and(|object| object.c4))
+            {
+                continue;
+            }
+            if entity.navigation.nav_com().is_some() {
+                refusal = "the sabotage carrier still walks somewhere";
+                continue;
+            }
+            if entity.mission.queued() != MissionId::NONE {
+                refusal = "the sabotage carrier has a queued order";
+                continue;
+            }
+            carrier = Some(id);
+            break;
+        }
+        let Some(planter) = carrier else {
+            if self.c4_order.is_none() {
+                self.c4_refusal = Some(refusal.into());
+            }
             return Ok(());
         };
         let Some(target) = sim
@@ -2036,8 +2075,23 @@ impl OpeningCapture {
                     .is_some_and(|entity| entity.is_ai_alive())
             })
         else {
+            if self.c4_order.is_none() {
+                self.c4_refusal = Some("no building stands on the cell the plan names".into());
+            }
             return Ok(());
         };
+        if crate::app::input::commands::picked_object_at_cell(
+            &state.config,
+            &state.match_state,
+            Some(rules),
+            cell,
+        ) != Some(target)
+        {
+            if self.c4_order.is_none() {
+                self.c4_refusal = Some("the tactical click did not pick this building".into());
+            }
+            return Ok(());
+        }
         let owner = sim.interner().resolve(player).to_owned();
         let Some(command @ crate::sim::command::Command::PlantC4 { .. }) =
             crate::app::input::commands::normal_object_order(
@@ -2047,8 +2101,10 @@ impl OpeningCapture {
                 target,
             )
         else {
-            self.c4_refusal =
-                Some("the ordinary click would not order a sabotage on this building".into());
+            if self.c4_order.is_none() {
+                self.c4_refusal =
+                    Some("the ordinary click would not order a sabotage on this building".into());
+            }
             return Ok(());
         };
         if crate::app::input::commands::try_schedule_command(
@@ -2067,7 +2123,7 @@ impl OpeningCapture {
                     order.planter = planter;
                     order.target = target;
                     order.cell = cell;
-                    order.issues.push(tick);
+                    order.issues.push((tick, planter, target));
                 }
                 None => {
                     self.c4_order = Some(C4Order {
@@ -2076,12 +2132,12 @@ impl OpeningCapture {
                         planter,
                         target,
                         cell,
-                        issues: vec![tick],
+                        issues: vec![(tick, planter, target)],
                     });
                 }
             }
             self.c4_refusal = None;
-        } else {
+        } else if self.c4_order.is_none() {
             self.c4_refusal = Some("the input queue refused the order".into());
         }
         Ok(())
@@ -2187,7 +2243,6 @@ impl OpeningCapture {
     /// each order through the ordinary object action and reserve the current
     /// sabotage carrier, whose queued mission would be replaced by Attack.
     fn issue_trace_attack(&mut self, state: &mut AppState, cells: &[(u16, u16)]) -> Result<()> {
-        use crate::sim::combat::TargetKind;
         use crate::sim::command::Command;
         use crate::sim::movement::locomotor::MovementLayer;
 
@@ -2202,7 +2257,7 @@ impl OpeningCapture {
             .simulation
             .session()
             .tick();
-        let (owner, targets, ids) = {
+        let (targets, probe) = {
             let runtime = state
                 .match_state
                 .sim_runtime
@@ -2210,30 +2265,73 @@ impl OpeningCapture {
                 .context("campaign runtime")?;
             let sim = &runtime.simulation;
             let mut targets = Vec::new();
+            let mut probe = Vec::new();
             for &cell in cells {
-                let Some(target) = sim
-                    .occupancy()
-                    .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground)
-                    .filter(|&id| {
-                        sim.entities()
-                            .get(id)
-                            .is_some_and(|entity| entity.is_ai_alive())
-                    })
-                else {
+                let building =
+                    sim.occupancy()
+                        .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground);
+                let picked = crate::app::input::commands::picked_object_at_cell(
+                    &state.config,
+                    &state.match_state,
+                    Some(&runtime.resources.rules),
+                    cell,
+                );
+                let target = building.filter(|&id| {
+                    sim.entities()
+                        .get(id)
+                        .is_some_and(|entity| entity.is_ai_alive())
+                });
+                let duplicate = targets.iter().any(|(id, _, _)| Some(*id) == target);
+                let reason = if building.is_none() {
+                    "no building on the cell"
+                } else if target.is_none() {
+                    "the building is not alive"
+                } else if picked != target {
+                    "the click does not pick this building"
+                } else if duplicate {
+                    "the cell names a building another cell already names"
+                } else {
+                    "admitted"
+                };
+                probe.push(json!({
+                    "cell": cell,
+                    "building": building,
+                    "picked": picked,
+                    "reason": reason,
+                }));
+                let Some(target) = target else {
                     continue;
                 };
+                if picked != Some(target) || duplicate {
+                    continue;
+                }
                 let target_type = sim
                     .entities()
                     .get(target)
                     .map(|entity| sim.interner().resolve(entity.type_ref()).to_owned());
                 targets.push((target, cell, target_type));
             }
-            if targets.is_empty() {
-                return Ok(());
-            }
-            let (_, owner, ids) =
-                armed_player_units(&state.match_state, Some(&runtime.resources.rules), false)?;
-            (owner, targets, ids)
+            (targets, probe)
+        };
+        self.attack_probe = probe;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let reserve_engineers = matches!(
+            self.target,
+            OpeningTarget::TriggerTrace { orders, .. } if orders.capture.is_some()
+        );
+        let (_, owner, ids) = {
+            let runtime = state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .context("campaign runtime")?;
+            armed_player_units(
+                &state.match_state,
+                Some(&runtime.resources.rules),
+                reserve_engineers,
+            )?
         };
         if let Some(order) = &self.attack_order
             && order
@@ -2258,38 +2356,38 @@ impl OpeningCapture {
             .filter(|id| Some(*id) != planter)
             .enumerate()
         {
-            let slot = index % targets.len();
-            let target = targets[slot].0;
-            let holds = {
+            let found = {
                 let runtime = state
                     .match_state
                     .sim_runtime
                     .runtime()
                     .context("campaign runtime")?;
-                runtime.simulation.entities().get(id).is_some_and(|entity| {
-                    let attack = MissionId::from_known(MissionType::Attack);
-                    let queued = entity.mission.queued();
-                    (queued == attack
-                        || (queued == MissionId::NONE && entity.mission.effective() == attack))
-                        && entity.attack_target.target() == Some(TargetKind::Entity(target))
-                })
+                let sim = &runtime.simulation;
+                if targets
+                    .iter()
+                    .any(|&(target, _, _)| holds_building_attack(sim, id, target))
+                {
+                    None
+                } else {
+                    targets
+                        .iter()
+                        .enumerate()
+                        .cycle()
+                        .skip(index % targets.len())
+                        .take(targets.len())
+                        .find_map(|(slot, &(target, _, _))| {
+                            let command = crate::app::input::commands::normal_object_order(
+                                &state.match_state,
+                                Some(&runtime.resources.rules),
+                                id,
+                                target,
+                            )?;
+                            matches!(command, Command::Attack { .. })
+                                .then_some((slot, command))
+                        })
+                }
             };
-            if holds {
-                continue;
-            }
-            let Some(command @ Command::Attack { .. }) = ({
-                let runtime = state
-                    .match_state
-                    .sim_runtime
-                    .runtime()
-                    .context("campaign runtime")?;
-                crate::app::input::commands::normal_object_order(
-                    &state.match_state,
-                    Some(&runtime.resources.rules),
-                    id,
-                    target,
-                )
-            }) else {
+            let Some((slot, command)) = found else {
                 continue;
             };
             if crate::app::input::commands::try_schedule_command(
@@ -2325,7 +2423,6 @@ impl OpeningCapture {
 
     fn issue_trace_capture(&mut self, state: &mut AppState, cells: &[(u16, u16)]) -> Result<()> {
         use crate::map::entities::EntityCategory;
-        use crate::sim::command::Command;
         use crate::sim::world::EngineerBuildingAction;
 
         let runtime = state
@@ -2336,9 +2433,8 @@ impl OpeningCapture {
         let sim = &runtime.simulation;
         let rules = &runtime.resources.rules;
         let player = sim.session().current_house().context("campaign player")?;
-        // The probe plays the scripted objective with the map's own
-        // knowledge: a human player would scout the cell first, the map's
-        // objective names the building. The fog reading stays in the receipt.
+        // The receipt lists map objectives even before the player can pick
+        // them. The click admission below gates the actual capture orders.
         let building_at = |(x, y)| {
             let id = sim.occupancy().first_building_on_layer(
                 x,
@@ -2366,6 +2462,12 @@ impl OpeningCapture {
                     "type": sim.interner().resolve(entity.type_ref()),
                     "owner": sim.interner().resolve(entity.owner()),
                     "visible": sim.fog().is_cell_visible(player, cell.0, cell.1),
+                    "picked": crate::app::input::commands::picked_object_at_cell(
+                        &state.config,
+                        &state.match_state,
+                        Some(rules),
+                        cell,
+                    ),
                 }),
                 None => json!({"cell": cell, "building": Value::Null}),
             })
@@ -2373,8 +2475,28 @@ impl OpeningCapture {
         let mut probe = json!({"cells": cell_observations});
         // The capture list is worked in the order it was named: the first
         // building the player does not own is the next one.
+        // A building an order already claims is not offered again, so a
+        // running capture keeps its place in the list.
+        let claimed: Vec<u64> = self
+            .capture_in_flight
+            .iter()
+            .filter_map(|entry| self.capture_orders.get(entry.order))
+            .map(|order| order.target)
+            .collect();
         let target = next_capture_cell(cells, |cell| {
-            building_at(cell).map(|(id, entity)| (id, entity.owner() == player))
+            building_at(cell).map(|(id, entity)| {
+                (
+                    id,
+                    entity.owner() == player
+                        || claimed.contains(&id)
+                        || crate::app::input::commands::picked_object_at_cell(
+                            &state.config,
+                            &state.match_state,
+                            Some(rules),
+                            cell,
+                        ) != Some(id),
+                )
+            })
         });
         let in_flight = self.capture_in_flight.is_some();
         let engineers = || {
@@ -2456,15 +2578,26 @@ impl OpeningCapture {
         let mut accepted = false;
         if let (Some((target, cell)), Some((engineer, x, y, _))) = (target, engineer) {
             let owner = sim.interner().resolve(player).to_owned();
-            accepted = crate::app::input::commands::try_schedule_command(
-                &mut state.match_state,
-                &owner,
-                Command::CaptureBuilding {
-                    engineer_id: engineer,
-                    target_building_id: target,
-                },
-            )
-            .is_some();
+            // The engineer's click must pick this building, and the
+            // engineer must take an order at all. The capture order itself
+            // carries the walk to the building.
+            if crate::app::input::commands::picked_object_at_cell(
+                &state.config,
+                &state.match_state,
+                Some(rules),
+                cell,
+            ) == Some(target)
+                && let Some(command) = crate::app::input::context_order::capture_building_order(
+                    sim, rules, engineer, target,
+                )
+            {
+                accepted = crate::app::input::commands::try_schedule_command(
+                    &mut state.match_state,
+                    &owner,
+                    command,
+                )
+                .is_some();
+            }
             if accepted {
                 let start_cell = (x, y);
                 self.capture_in_flight = Some(CaptureInFlight {
@@ -2820,8 +2953,13 @@ impl OpeningCapture {
                     let target = sim.entities().get(order.target);
                     json!({
                         "cell": order.cell,
-                        "issue_tick": order.tick,
-                        "issue_ticks": order.issues,
+                        "issue_tick": order.last_tick,
+                        "issue_ticks": order.issues.iter().map(|&(tick, _, _)| tick).collect::<Vec<_>>(),
+                        "issues": order.issues.iter().map(|&(tick, planter, target)| json!({
+                            "tick": tick,
+                            "planter_id": planter,
+                            "target_id": target,
+                        })).collect::<Vec<_>>(),
                         "planter_id": order.planter,
                         "planter": planter.map(|entity| json!({
                             "type": sim.interner().resolve(entity.type_ref()),
@@ -2861,6 +2999,9 @@ impl OpeningCapture {
                     })
                 },
             );
+            if !self.attack_probe.is_empty() {
+                receipt["attack_probe"] = json!(self.attack_probe);
+            }
         }
         if !self.film_ticks.is_empty() {
             receipt["film_ticks"] = json!(self.film_ticks);
@@ -3257,6 +3398,15 @@ fn probe_unlocked_mouse_edges(state: &mut AppState) -> Result<Value> {
 ///
 /// `reserve_engineers` keeps the engineers out of the group: they carry the
 /// plan's capture orders, and the group's attack-move would replace them.
+fn holds_building_attack(sim: &Simulation, id: u64, target: u64) -> bool {
+    sim.entities().get(id).is_some_and(|entity| {
+        let attack = MissionId::from_known(MissionType::Attack);
+        let queued = entity.mission.queued();
+        (queued == attack || (queued == MissionId::NONE && entity.mission.effective() == attack))
+            && entity.attack_target.target() == Some(crate::sim::combat::TargetKind::Entity(target))
+    })
+}
+
 fn armed_player_units(
     match_state: &MatchState,
     rules: Option<&crate::rules::ruleset::RuleSet>,
