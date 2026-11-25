@@ -39,20 +39,36 @@ pub(crate) fn queue_build_by_type(state: &mut AppState, type_id: &str, repeat: u
         return;
     };
     let type_interned = intern_in_sim(state, type_id);
+    let mut queued = 0u32;
     for _ in 0..repeat.max(1) {
-        schedule_command(
+        // Repeated clicks share the bounded input queue. Stop this batch at
+        // the first refusal and keep the ordinary backpressure notification.
+        if try_schedule_command(
             state,
             &owner,
             Command::QueueProduction {
                 type_id: type_interned,
             },
-        );
+        )
+        .is_none()
+        {
+            if state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .is_some_and(|runtime| runtime.simulation.available_local_command_slots() == 0)
+            {
+                super::messages::post_command_backpressure(state);
+            }
+            break;
+        }
+        queued += 1;
     }
     log::info!(
         "Build command queued: owner={} type={} count={} issue_frame=current",
         owner,
         type_id,
-        repeat.max(1)
+        queued
     );
 }
 
@@ -695,6 +711,19 @@ pub(crate) fn normal_object_order(
     )
 }
 
+/// The object a player's own click at the centre of `cell` picks.
+///
+/// A plan names a cell, not an object. Native resolves every click through
+/// `Tactical::PickObjectAtScreenPoint` (`0x006DA380`) and
+/// `DisplayClass::ProcessClickCoords` (`0x00692300`, `0x00692480`) discards
+/// anything the pick does not admit, so an order a plan issues may only name
+/// an object the player's own click would pick there.
+pub(crate) fn picked_object_at_cell(state: &AppState, cell: (u16, u16)) -> Option<u64> {
+    let level = state.resolved_terrain()?.cell(cell.0, cell.1)?.level;
+    let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
+    visible_object_under_point(state, x, y)
+}
+
 /// Apply the tactical pointer gate at the projected center of a plan cell.
 pub(crate) fn super_weapon_cell_target_is_valid(
     state: &AppState,
@@ -715,16 +744,11 @@ pub(crate) fn super_weapon_cell_target_is_valid(
     else {
         return false;
     };
-    let level = state
-        .resolved_terrain()
-        .and_then(|terrain| terrain.cell(cell.0, cell.1))
-        .map_or(0, |cell| cell.level);
-    let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
     super_weapon_pointer_target_is_valid(
         &runtime.simulation,
         viewer,
         sw.kind,
-        visible_object_under_point(state, x, y),
+        picked_object_at_cell(state, cell),
     )
 }
 

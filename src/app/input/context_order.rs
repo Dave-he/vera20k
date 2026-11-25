@@ -219,6 +219,30 @@ pub(super) use self_click::self_answers_no_deploy;
 pub(super) use self_click::self_click_command;
 pub(super) use self_click::self_detonates;
 
+/// The capture order a player's click on a building issues.
+///
+/// The click producer keeps a receiver the player may not control out of the
+/// selection ([`crate::sim::world::Simulation::click_order_receivers`]: a
+/// berserk unit, and with Ares a deactivated one), so an order a plan issues
+/// straight at a building may only name such a receiver.
+pub(crate) fn capture_building_order(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    engineer_id: u64,
+    target_building_id: u64,
+) -> Option<Command> {
+    if sim
+        .click_order_receivers(&[engineer_id], rules.ares())
+        .is_empty()
+    {
+        return None;
+    }
+    Some(Command::CaptureBuilding {
+        engineer_id,
+        target_building_id,
+    })
+}
+
 /// Resolve a normal tactical object click for a caller naming both objects.
 /// FootClass::ClickedAction (0x004D7788) uses the infantry's What_Action
 /// (0x0051E9F1) for sabotage. The attack rung (0x006FFEC0) checks alliances.
@@ -287,6 +311,10 @@ mod retail_terrain_tests;
 #[cfg(all(test, tests_app_input_a_c))]
 #[path = "context_order_retail_inactive_unit_tests.rs"]
 mod retail_inactive_unit_tests;
+
+#[cfg(all(test, tests_app_input_a_c))]
+#[path = "context_order_capture_admission_tests.rs"]
+mod capture_admission_tests;
 
 #[cfg(all(test, tests_app_input_a_c))]
 #[path = "context_order_retail_self_deploy_tests.rs"]

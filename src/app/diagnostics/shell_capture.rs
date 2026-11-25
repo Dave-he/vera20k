@@ -2240,6 +2240,7 @@ fn parse_trace_legs(cells: &str) -> Result<(TraceLegs, u8)> {
 /// Read the ordered `-train-<TYPE>-<N>[,<TYPE>-<N>...]` unit list.
 fn parse_trace_train(list: &str) -> Result<movies::TraceTrain> {
     let mut train = movies::TraceTrain::default();
+    let mut remaining = crate::sim::command_queue::OUT_LIST_CAPACITY as u32;
     for entry in list.split(',') {
         let (type_id, count) = entry
             .rsplit_once('-')
@@ -2248,6 +2249,12 @@ fn parse_trace_train(list: &str) -> Result<movies::TraceTrain> {
             .parse()
             .context("trigger trace -train count is not an integer")?;
         ensure!(count > 0, "trigger trace -train count must be positive");
+        remaining = remaining.checked_sub(count).with_context(|| {
+            format!(
+                "trigger trace -train queues at most {} units per frame",
+                crate::sim::command_queue::OUT_LIST_CAPACITY
+            )
+        })?;
         let name = movies::TraceTypeName::new(type_id)
             .context("trigger trace -train type name is too long")?;
         ensure!(
@@ -4883,6 +4890,8 @@ mod tests {
             "campaign-trigger-trace-ALL01UMD-tick-100-legs-100-1-1,200-2-2,300-3-3,400-4-4,500-5-5,600-6-6,700-7-7,800-8-8,900-9-9",
             "campaign-trigger-trace-ALL01UMD-tick-100-capture-push-1-1",
             "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER",
+            "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-4294967295",
+            "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-100,MTNK-100",
             "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-0",
             "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-many",
             "campaign-trigger-trace-ALL01UMD-tick-100-train-A-VERY-LONG-UNIT-TYPE-NAME-1",
