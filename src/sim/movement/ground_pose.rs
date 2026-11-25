@@ -175,9 +175,7 @@ impl Position {
             self.put_z(deck.wrapping_add(height));
             return;
         }
-        let Some(ground) = ground_at(world_xy, terrain, path_grid) else {
-            return;
-        };
+        let ground = ground_at(world_xy, terrain, path_grid).unwrap_or(0);
         self.put_z(z_at_height(ground, height, on_bridge));
     }
 

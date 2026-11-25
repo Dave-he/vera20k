@@ -4,6 +4,26 @@
 use super::*;
 use crate::rules::native_processing::RulesLayerKind;
 
+#[test]
+fn vera_ai_policy_changes_the_rules_hash_only_when_enabled() {
+    let ini = IniFile::from_str(&format!("{}\n[VeraAI]\nEnabled=yes\n", make_test_rules()));
+    let mut rules = RuleSet::from_ini(&ini).unwrap();
+    let enabled = rules.simulation_config_hash();
+    // Change the effective policy while retaining the same source INI hash.
+    let mut policy = *rules.vera_ai();
+    policy.enabled = false;
+    rules.set_vera_ai(policy);
+    let disabled = rules.simulation_config_hash();
+    assert_ne!(enabled, disabled);
+
+    policy.attack_threshold += 1;
+    rules.set_vera_ai(policy);
+    assert_eq!(rules.simulation_config_hash(), disabled);
+    policy.enabled = true;
+    rules.set_vera_ai(policy);
+    assert_ne!(rules.simulation_config_hash(), enabled);
+}
+
 /// Build a minimal rules.ini string for testing.
 fn make_test_rules() -> String {
     "\
