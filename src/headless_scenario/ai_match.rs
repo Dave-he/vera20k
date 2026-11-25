@@ -239,10 +239,23 @@ fn load(retail_dir: &Path, request: &AiMatchRequest) -> Result<HeadlessScenario,
         .resources_mut()
         .rules
         .set_vera_ai(request.policy);
-    let simulation = &mut scenario.runtime.simulation;
+    match_start(&mut scenario.runtime.simulation);
+    Ok(scenario)
+}
+
+/// The handoff a real match's start does (`app::loading::transitions`), so
+/// the trainer measures the match a player plays.
+///
+/// The turn streams are the part that matters: a real match draws each
+/// object's turn from its own stream (`sim::world::turn_streams`), so a
+/// trainer that kept the shared stream would tune the policy against
+/// another game than the one the player meets.
+fn match_start(simulation: &mut crate::sim::world::Simulation) {
     simulation.batch_path_searches();
     simulation.batch_target_scans();
-    Ok(scenario)
+    simulation.present_effect_anims();
+    simulation.separate_turn_streams(true);
+    simulation.sleep_idle_objects_in_match();
 }
 
 /// Run the loaded match until it is decided or the frame limit is reached.
@@ -360,3 +373,7 @@ fn run(
 pub fn vera_house_name(outcome: &AiMatchOutcome) -> Option<&str> {
     outcome.houses.first().map(String::as_str)
 }
+
+#[cfg(all(test, tests_scenario))]
+#[path = "ai_match_tests.rs"]
+mod tests;

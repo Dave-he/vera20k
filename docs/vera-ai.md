@@ -100,7 +100,10 @@ ai-eval  --map NewHghts.mmx --seeds 4 --policy best.json
 
 `ai-train` plays the same matches for every candidate — the maps and seeds
 on its command line — through `headless_scenario::ai_match`, the same core
-the game plays, and keeps the candidates that score better. The score of a
+the game plays, and keeps the candidates that score better. The match starts
+the way a real match starts (`app::loading::transitions`), so every object's
+turn draws from its own stream (`sim::world::turn_streams`) and the trainer
+measures the match a player meets. The score of a
 match is `+1` for a win, `-1` for a loss, and, for an undecided match,
 half the difference in remaining house value divided by the combined value. `ai-eval`
 measures one policy the same way, so a number the trainer found means the
