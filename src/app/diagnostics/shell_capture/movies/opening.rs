@@ -107,8 +107,11 @@ const CAPTURE_ORDER_GRACE_TICKS: u64 = 120;
 /// `push` sends the player's armed units toward a cell. `capture` names the
 /// buildings the probe captures, in order, as engineers become available.
 /// `legs` names the cells the units attack toward in turn, each from its own
-/// tick. `train` names the units the player trains. `capture_after` is the
-/// tick the capture orders may first be issued on.
+/// tick. `train` names the units the player trains, and `train_every` the
+/// interval that batch repeats on. `capture_after` is the
+/// tick the capture orders may first be issued on. `film_every` is the tick
+/// interval the retail screenshot key is pressed on, so the run leaves the
+/// pictures a player would take of the same battle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TraceOrders {
     /// The cell the armed force attacks toward.
@@ -119,6 +122,9 @@ pub struct TraceOrders {
     pub legs: Option<(TraceLegs, u8)>,
     /// The unit types the player trains and how many of each.
     pub train: TraceTrain,
+    /// The tick interval the training batch repeats on. Without it the
+    /// batch is played once, on the first tick the player may order.
+    pub train_every: Option<u64>,
     /// A superweapon to launch at the given cell once its cameo can fire.
     pub launch: Option<(TraceTypeName, (u16, u16))>,
     /// The tick the launch order may first be issued on.
@@ -354,7 +360,8 @@ pub enum OpeningTarget {
     /// toward a cell, `capture` names the buildings the probe captures, in
     /// order, as engineers become available, `legs` names the cells the
     /// units attack toward in turn, `train` names the units the player
-    /// trains and `capture_after` is the tick the captures may start on.
+    /// trains, `train_every` the interval that batch repeats on, and
+    /// `capture_after` is the tick the captures may start on.
     TriggerTrace {
         scenario: &'static str,
         tick: u64,
@@ -451,6 +458,11 @@ pub(super) struct OpeningCapture {
     capture_in_flight: Option<CaptureInFlight>,
     /// The units the plan trains and how many of each.
     train: Vec<(String, u32)>,
+    /// The tick interval the training batch repeats on, when the plan names
+    /// one. A plan without it plays the batch once.
+    train_every: Option<u64>,
+    /// The tick the last training batch went out on.
+    train_tick: Option<u64>,
     /// What each training batch asked for and how many copies the input
     /// queue accepted.
     train_orders: Vec<Value>,
@@ -493,8 +505,10 @@ pub(super) struct OpeningCapture {
 
 impl OpeningCapture {
     pub(super) fn new(target: OpeningTarget, save_directory: PathBuf) -> Self {
-        // The train order is played once, so the capture owns it from here on.
+        // The train order belongs to the capture, so the capture owns it
+        // from here on.
         let mut train = Vec::new();
+        let mut train_every = None;
         let mut capture_after = None;
         let mut film_every = None;
         if let OpeningTarget::TriggerTrace { orders, .. } = &target {
@@ -503,6 +517,7 @@ impl OpeningCapture {
                 .iter()
                 .map(|(name, count)| (name.to_string(), count))
                 .collect();
+            train_every = orders.train_every;
             capture_after = orders.capture_after;
             film_every = orders.film_every;
         }
@@ -536,6 +551,8 @@ impl OpeningCapture {
             capture_in_flight: None,
             capture_after,
             train,
+            train_every,
+            train_tick: None,
             train_orders: Vec::new(),
             launch: TraceLaunch::default(),
             c4_order: None,
@@ -854,29 +871,50 @@ impl OpeningCapture {
             }
             if !self.train.is_empty() {
                 let mut sounds = crate::app::ui_sound::UiSounds::default();
-                for (type_id, count) in std::mem::take(&mut self.train) {
-                    let queued = crate::app::input::commands::queue_build_by_type(
-                        &state.platform,
-                        &state.renderer,
-                        &state.diag,
-                        &state.frontend,
-                        &mut state.match_state,
-                        rules_source,
-                        &state.shell_rules,
-                        &state.strings,
-                        &mut sounds,
-                        &state.settings,
-                        &type_id,
-                        count,
-                    );
-                    // The input queue is bounded, so a batch can come up
-                    // short. The receipt says what was asked for and what
-                    // was accepted, so a missing copy is never silent.
-                    self.train_orders.push(json!({
-                        "type": type_id,
-                        "requested": count,
-                        "queued": queued,
-                    }));
+                // A plan without an interval plays the batch once. A plan
+                // with one plays it again on every interval, so a base the
+                // map builds later still gets the order.
+                let tick = state
+                    .match_state
+                    .sim_runtime
+                    .runtime()
+                    .map(|runtime| runtime.simulation.session().tick());
+                let due = match (self.train_tick, self.train_every) {
+                    (None, _) => true,
+                    (Some(last), Some(every)) => {
+                        tick.is_some_and(|tick| tick >= last.saturating_add(every))
+                    }
+                    (Some(_), None) => false,
+                };
+                // Without a tick there is no interval to count, so the batch
+                // waits for one instead of going out on every frame.
+                if due && tick.is_some() {
+                    self.train_tick = tick;
+                    for (type_id, count) in self.train.clone() {
+                        let queued = crate::app::input::commands::queue_build_by_type(
+                            &state.platform,
+                            &state.renderer,
+                            &state.diag,
+                            &state.frontend,
+                            &mut state.match_state,
+                            rules_source,
+                            &state.shell_rules,
+                            &state.strings,
+                            &mut sounds,
+                            &state.settings,
+                            &type_id,
+                            count,
+                        );
+                        // The input queue is bounded, so a batch can come up
+                        // short. The receipt says what was asked for and what
+                        // was accepted, so a missing copy is never silent.
+                        self.train_orders.push(json!({
+                            "tick": self.train_tick,
+                            "type": type_id,
+                            "requested": count,
+                            "queued": queued,
+                        }));
+                    }
                 }
             }
             if let Some((cells, len)) = orders.capture {
