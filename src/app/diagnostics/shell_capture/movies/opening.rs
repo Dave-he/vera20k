@@ -1744,6 +1744,8 @@ impl OpeningCapture {
         use crate::map::entities::EntityCategory;
         use crate::sim::movement::locomotor::MovementLayer;
 
+        let reveal = self.reveal;
+
         /// The click a player repeats: the order is given again once the
         /// charge's own period is over, so a charge that was lost with the
         /// mission it was queued behind is given again.
@@ -1809,7 +1811,7 @@ impl OpeningCapture {
             }
             return Ok(());
         };
-        if crate::app::input::commands::picked_object_at_cell(state, cell) != Some(target) {
+        if plan_pick(state, reveal, cell) != Some(target) {
             if self.c4_order.is_none() {
                 self.c4_refusal = Some("the tactical click did not pick this building".into());
             }
