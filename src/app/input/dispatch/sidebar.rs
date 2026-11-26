@@ -176,7 +176,8 @@ fn sidebar_cameo_press(
             .match_state
             .match_presentation
             .sidebar_projection
-            .model.cameo_factory(sim, sim.interner().get(&owner)?, type_iid?)
+            .model
+            .cameo_factory(sim, sim.interner().get(&owner)?, type_iid?)
             .map(|factory| {
                 (
                     factory.cameo_state(),
@@ -204,7 +205,8 @@ fn sidebar_cameo_press(
                 .match_state
                 .match_presentation
                 .sidebar_projection
-                .model.cameo_request(type_id)
+                .model
+                .cameo_request(type_id)
         }),
         press,
         at_build_limit,
@@ -286,7 +288,8 @@ fn sidebar_cameo_press(
             .match_state
             .match_presentation
             .sidebar_projection
-            .model.record_cameo_click(
+            .model
+            .record_cameo_click(
                 &runtime.simulation,
                 &runtime.resources.rules,
                 owner,
@@ -357,7 +360,9 @@ fn sidebar_cameo_press(
                         queue_build_by_type(state, queued, 1);
                     }
                 }
-                None => queue_build_by_type(state, type_id, repeat),
+                None => {
+                    queue_build_by_type(state, type_id, repeat);
+                }
             }
         }
         Some(sidebar_eva::CameoOrder::Suspend) => {

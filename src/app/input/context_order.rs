@@ -18,7 +18,6 @@ use crate::app::types::HoverTargetKind;
 use crate::app::types::OrderMode;
 #[cfg(test)]
 use crate::map::entities::EntityCategory;
-#[cfg(test)]
 use crate::sim::combat::TargetKind;
 use crate::sim::command::Command;
 #[cfg(test)]
@@ -143,10 +142,10 @@ pub(super) use click_command::ObjectKeyAction;
 use click_command::attack_support_command;
 pub(super) use click_command::cell_guard_area_action;
 use click_command::cell_guard_area_action_with;
-use click_command::healer_terrain_key_order;
 use click_command::cell_harvest_order;
 use click_command::entity_can_attack_move;
 use click_command::guard_area_admitted;
+use click_command::healer_terrain_key_order;
 use click_command::move_click_command;
 #[cfg(test)]
 use click_command::object_attack_click_command;
@@ -221,26 +220,42 @@ pub(super) use self_click::self_detonates;
 
 /// The capture order a player's click on a building issues.
 ///
-/// The click producer keeps a receiver the player may not control out of the
-/// selection ([`crate::sim::world::Simulation::click_order_receivers`]: a
-/// berserk unit, and with Ares a deactivated one), so an order a plan issues
-/// straight at a building may only name such a receiver.
+/// The click producer owns the admission ([`entry::engineer_building_click`]):
+/// the receiver filter the selection applies
+/// ([`crate::sim::world::Simulation::click_order_receivers`]: a berserk
+/// unit, and with Ares a deactivated one), the engineer's building action and
+/// the control check the producer makes before it enqueues. A plan that
+/// issues the order straight at the building asks the producer, so it cannot
+/// order what the player's own click would refuse.
 pub(crate) fn capture_building_order(
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
     engineer_id: u64,
     target_building_id: u64,
 ) -> Option<Command> {
-    if sim
-        .click_order_receivers(&[engineer_id], rules.ares())
-        .is_empty()
-    {
-        return None;
+    match entry::engineer_building_click(sim, rules, engineer_id, target_building_id) {
+        entry::EngineerBuildingClick::Consumed {
+            action: crate::sim::world::EngineerBuildingAction::Capture,
+            order,
+        } => order,
+        _ => None,
     }
-    Some(Command::CaptureBuilding {
-        engineer_id,
-        target_building_id,
-    })
+}
+
+/// The order one receiver commits for an attack-move click's destination.
+///
+/// The plan's march is the player's own attack-move click, so the producer
+/// promotes it per object: a unit whose type refuses an attack-move keeps the
+/// plain move it commits (ClickedMission, `0x006FFBE0`, promotes Move to
+/// attack-move, mission 29, while the attack-move chord is on and the
+/// receiver can attack-move, vt+0x4C0).
+pub(crate) fn attack_move_click_command(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    entity_id: u64,
+    destination: TargetKind,
+) -> Command {
+    click_command::move_click_command(sim, rules, OrderMode::AttackMove, entity_id, destination)
 }
 
 /// Resolve a normal tactical object click for a caller naming both objects.

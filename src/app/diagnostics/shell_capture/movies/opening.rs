@@ -454,6 +454,9 @@ pub(super) struct OpeningCapture {
     capture_in_flight: Vec<CaptureInFlight>,
     /// The units the plan trains and how many of each.
     train: Vec<(String, u32)>,
+    /// What each training batch asked for and how many copies the input
+    /// queue accepted.
+    train_orders: Vec<Value>,
     /// The trace's superweapon launch and what it did in the simulation.
     launch: TraceLaunch,
     c4_order: Option<C4Order>,
@@ -538,6 +541,7 @@ impl OpeningCapture {
             film_every,
             film_ticks: Vec::new(),
             train,
+            train_orders: Vec::new(),
             launch: TraceLaunch::default(),
             c4_order: None,
             c4_refusal: None,
@@ -786,7 +790,16 @@ impl OpeningCapture {
             }
             if !self.train.is_empty() {
                 for (type_id, count) in std::mem::take(&mut self.train) {
-                    crate::app::input::commands::queue_build_by_type(state, &type_id, count);
+                    let queued =
+                        crate::app::input::commands::queue_build_by_type(state, &type_id, count);
+                    // The input queue is bounded, so a batch can come up
+                    // short. The receipt says what was asked for and what
+                    // was accepted, so a missing copy is never silent.
+                    self.train_orders.push(json!({
+                        "type": type_id,
+                        "requested": count,
+                        "queued": queued,
+                    }));
                 }
             }
             if let Some((cells, len)) = orders.capture {
@@ -1361,7 +1374,6 @@ impl OpeningCapture {
     /// minute so new and idle units follow. Player input only.
     fn issue_trace_push_orders(&mut self, state: &mut AppState) -> Result<()> {
         use crate::sim::combat::TargetKind;
-        use crate::sim::command::Command;
         const PERIOD_TICKS: u64 = 900;
         // Engineers carry their own capture orders. The DefuseKit can make
         // them eligible for the armed group, whose attack-move replaces those orders.
@@ -1404,23 +1416,41 @@ impl OpeningCapture {
         {
             return Ok(());
         }
-        for &entity_id in &ids {
-            ensure!(
-                crate::app::input::commands::try_schedule_command(
-                    state,
-                    &owner,
-                    Command::AttackMove {
+        // The march is the player's own attack-move click: the receiver
+        // filter the selection applies, and the producer that promotes the
+        // move per object. A receiver the player may not order takes no
+        // order.
+        let orders = {
+            let runtime = state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .context("campaign runtime")?;
+            let sim = &runtime.simulation;
+            let rules = &runtime.resources.rules;
+            sim.click_order_receivers(&ids, rules.ares())
+                .into_iter()
+                .map(|entity_id| {
+                    crate::app::input::context_order::attack_move_click_command(
+                        sim,
+                        rules,
                         entity_id,
-                        target: None,
-                        destination: Some(TargetKind::Cell(cell.0, cell.1)),
-                    }
-                )
-                .is_some(),
-                "push attack-move input rejected"
-            );
+                        TargetKind::Cell(cell.0, cell.1),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut refused = 0usize;
+        for command in orders {
+            if crate::app::input::commands::try_schedule_command(state, &owner, command).is_none() {
+                refused += 1;
+            }
         }
         self.push_destination = Some(cell);
         self.push_orders.push((tick, ids.len()));
+        if refused > 0 {
+            log::info!("push attack-move refused for {refused} receivers at tick {tick}");
+        }
         Ok(())
     }
 
@@ -2556,6 +2586,9 @@ impl OpeningCapture {
         }
         if !self.film_ticks.is_empty() {
             receipt["film_ticks"] = json!(self.film_ticks);
+        }
+        if !self.train_orders.is_empty() {
+            receipt["train_orders"] = json!(self.train_orders);
         }
         if matches!(
             self.target,
