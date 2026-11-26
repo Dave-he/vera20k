@@ -74,7 +74,8 @@ const CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE: &str = "campaign-all1-first-live-fram
 /// segments may come in either order; the push cell and the capture cells
 /// name different places. `-train-<TYPE>-<N>` trains units and
 /// `-train-every-<TICKS>` repeats that training batch on that interval,
-/// `-launch-<TYPE>-
+/// `-reveal` lets the plan's clicks name a target the player has not
+/// spotted, `-launch-<TYPE>-
 /// <X>-<Y>` clicks a superweapon at a cell once its cameo can fire,
 /// `-launch-at-<TICK>` delays that click, and `-c4-<X>-<Y>` names the cell
 /// of the building a C4 carrier sabotages. `-c4-at-<TICK>` delays that order.
@@ -2047,6 +2048,7 @@ fn parse_u32(value: String, flag: &str) -> Result<u32> {
 /// the `-legs-<tick>-<X>-<Y>[,<tick>-<X>-<Y>...]` leg list, the
 /// `-train-<TYPE>-<N>[,<TYPE>-<N>...]` unit list, the
 /// `-train-every-<TICKS>` interval the training batch repeats on, the
+/// `-reveal` flag that lifts the shroud gate of the plan's clicks, the
 /// `-capture-after-<TICK>` delay, the `-launch-<TYPE>-<X>-<Y>` superweapon
 /// click when ready, the `-launch-at-<TICK>` delay before that click, the
 /// `-c4-<X>-<Y>` cell of the building a C4 carrier sabotages, the
@@ -2074,6 +2076,8 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         .map(|(at, _)| at)
         .find(|at| Some(*at) != train_every_at);
     let film_at = value.find("-film-");
+    // The reveal flag carries no value: the plan only names it.
+    let reveal_at = value.find("-reveal");
     // The launch and its delay both start with "-launch-", so the launch is
     // the "-launch-" that is not the start of "-launch-at-".
     let launch_after_at = value.find("-launch-at-");
@@ -2101,6 +2105,7 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         legs_at,
         train_at,
         train_every_at,
+        reveal_at,
         capture_after_at,
         film_at,
         launch_at,
@@ -2166,6 +2171,9 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
             "trigger trace -train-every interval must be positive"
         );
         orders.train_every = Some(every);
+    }
+    if reveal_at.is_some() {
+        orders.reveal = true;
     }
     if let Some(index) = capture_after_at {
         let start = index + "-capture-after-".len();

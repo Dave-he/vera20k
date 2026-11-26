@@ -127,6 +127,23 @@ pub(super) fn visible_object_under_point(
     world_x: f32,
     world_y: f32,
 ) -> Option<u64> {
+    object_under_point(
+        state,
+        world_x,
+        world_y,
+        state.match_state.sandbox_full_visibility,
+    )
+}
+
+/// The same picker with the shroud gate set by the caller. The game's own
+/// clicks keep the gate; a plan may name a target the player has not
+/// spotted.
+fn object_under_point(
+    state: &AppState,
+    world_x: f32,
+    world_y: f32,
+    ignore_visibility: bool,
+) -> Option<u64> {
     let sim = state
         .match_state
         .sim_runtime
@@ -138,7 +155,7 @@ pub(super) fn visible_object_under_point(
         world_x,
         world_y,
         &owner,
-        state.match_state.sandbox_full_visibility,
+        ignore_visibility,
     )
     .map(|hover| hover.stable_id)
 }
@@ -773,6 +790,20 @@ pub(crate) fn picked_object_at_cell(state: &AppState, cell: (u16, u16)) -> Optio
     let level = state.resolved_terrain()?.cell(cell.0, cell.1)?.level;
     let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
     visible_object_under_point(state, x, y)
+}
+
+/// The object a plan's own click at the centre of `cell` picks, whether or
+/// not the player has spotted it. A plan may order an attack on a building
+/// the player has not seen yet: the order is the same ordinary order the
+/// player would give, and only the shroud gate of the pick is lifted. The
+/// game's own clicks keep that gate.
+pub(crate) fn picked_object_at_cell_ignoring_shroud(
+    state: &AppState,
+    cell: (u16, u16),
+) -> Option<u64> {
+    let level = state.resolved_terrain()?.cell(cell.0, cell.1)?.level;
+    let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
+    object_under_point(state, x, y, true)
 }
 
 /// Apply the tactical pointer gate at the projected center of a plan cell.

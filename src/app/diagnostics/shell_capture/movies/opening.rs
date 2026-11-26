@@ -141,6 +141,10 @@ pub struct TraceOrders {
     pub capture_after: Option<u64>,
     /// The tick interval the retail screenshot key is pressed on.
     pub film_every: Option<u64>,
+    /// Whether the plan's own clicks may name a target the player has not
+    /// spotted. The shroud gate of the pick is lifted; the orders stay the
+    /// ordinary player orders.
+    pub reveal: bool,
 }
 
 /// The trace's superweapon launch: the click it issued and what the
@@ -485,6 +489,9 @@ pub(super) struct OpeningCapture {
     capture_after: Option<u64>,
     /// The tick interval the retail screenshot key is pressed on.
     film_every: Option<u64>,
+    /// Whether the plan's own clicks may name a target the player has not
+    /// spotted.
+    reveal: bool,
     /// The ticks the screenshot key was pressed on, in order.
     film_ticks: Vec<u64>,
     /// What the capture probe last saw: the named cells, their buildings,
@@ -512,6 +519,7 @@ impl OpeningCapture {
         let mut train_every = None;
         let mut capture_after = None;
         let mut film_every = None;
+        let mut reveal = false;
         if let OpeningTarget::TriggerTrace { orders, .. } = &target {
             train = orders
                 .train
@@ -521,6 +529,7 @@ impl OpeningCapture {
             train_every = orders.train_every;
             capture_after = orders.capture_after;
             film_every = orders.film_every;
+            reveal = orders.reveal;
         }
         Self {
             target,
@@ -552,6 +561,7 @@ impl OpeningCapture {
             capture_in_flight: Vec::new(),
             capture_after,
             film_every,
+            reveal,
             film_ticks: Vec::new(),
             train,
             train_every,
@@ -1954,6 +1964,8 @@ impl OpeningCapture {
         use crate::sim::command::Command;
         use crate::sim::movement::locomotor::MovementLayer;
 
+        let reveal = self.reveal;
+
         // The click a player repeats: the order is given again once the
         // march's period is over, not every frame.
         const ATTACK_REPEAT_TICKS: u64 = 900;
@@ -1978,7 +1990,7 @@ impl OpeningCapture {
                 let building =
                     sim.occupancy()
                         .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground);
-                let picked = crate::app::input::commands::picked_object_at_cell(state, cell);
+                let picked = plan_pick(state, reveal, cell);
                 let target = building.filter(|&id| {
                     sim.entities()
                         .get(id)
@@ -2109,6 +2121,8 @@ impl OpeningCapture {
         use crate::map::entities::EntityCategory;
         use crate::sim::world::EngineerBuildingAction;
 
+        let reveal = self.reveal;
+
         let runtime = state
             .match_state
             .sim_runtime
@@ -2146,7 +2160,7 @@ impl OpeningCapture {
                     "type": sim.interner().resolve(entity.type_ref()),
                     "owner": sim.interner().resolve(entity.owner()),
                     "visible": sim.fog().is_cell_visible(player, cell.0, cell.1),
-                    "picked": crate::app::input::commands::picked_object_at_cell(state, cell),
+                    "picked": plan_pick(state, reveal, cell),
                 }),
                 None => json!({"cell": cell, "building": Value::Null}),
             })
@@ -2168,8 +2182,7 @@ impl OpeningCapture {
                     id,
                     entity.owner() == player
                         || claimed.contains(&id)
-                        || crate::app::input::commands::picked_object_at_cell(state, cell)
-                            != Some(id),
+                        || plan_pick(state, reveal, cell) != Some(id),
                 )
             })
         });
@@ -2753,6 +2766,9 @@ fn opening_observation(state: &AppState) -> Result<Value> {
     let mut flashing = Vec::new();
     let mut building_receivers = Vec::new();
     let mut aircraft = Vec::new();
+    // Where the player's own units stand, so a receipt shows whether the
+    // army reached the cells the plan ordered it to.
+    let mut player_units = Vec::new();
     for (_, entity) in sim
         .entities()
         .iter_sorted()
@@ -2797,6 +2813,15 @@ fn opening_observation(state: &AppState) -> Result<Value> {
                     "output": power.total_output(), "drain": power.total_drain(),
                     "low_power": power.is_low_power(),
                 })),
+            }));
+        }
+        if viewer.is_some_and(|viewer| entity.owner() == viewer)
+            && entity.category() != crate::map::entities::EntityCategory::Structure
+        {
+            player_units.push(json!({
+                "id": entity.stable_id(), "type": name,
+                "cell": [entity.position.rx(), entity.position.ry()],
+                "health": entity.health.current(),
             }));
         }
         if entity.flashing.flashed() {
@@ -2850,6 +2875,7 @@ fn opening_observation(state: &AppState) -> Result<Value> {
         "fog_viewer": viewer.map(|viewer| sim.interner().resolve(viewer)),
         "active_types": active_types, "flashing": flashing, "no_effects_anims": markers,
         "building_receivers": building_receivers, "aircraft": aircraft,
+        "player_units": player_units,
         "super_timers": state.rules().map(|rules|
             crate::sim::superweapon::super_timer_views(sim, rules).into_iter().map(|view|
                 json!({"owner": sim.interner().resolve(view.owner()),
@@ -3049,6 +3075,17 @@ fn holds_building_attack(sim: &Simulation, id: u64, target: u64) -> bool {
         (queued == attack || (queued == MissionId::NONE && entity.mission.effective() == attack))
             && entity.attack_target.target() == Some(crate::sim::combat::TargetKind::Entity(target))
     })
+}
+
+/// The object the plan's own click picks at the cell. A plan that reveals
+/// may name a target the player has not spotted: the shroud gate of the
+/// pick is lifted and the order stays the ordinary player order.
+fn plan_pick(state: &AppState, reveal: bool, cell: (u16, u16)) -> Option<u64> {
+    if reveal {
+        crate::app::input::commands::picked_object_at_cell_ignoring_shroud(state, cell)
+    } else {
+        crate::app::input::commands::picked_object_at_cell(state, cell)
+    }
 }
 
 fn player_group_units(

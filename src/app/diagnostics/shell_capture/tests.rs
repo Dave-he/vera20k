@@ -1136,6 +1136,16 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
         (0, (0, 0)),
     ];
     assert_eq!(movies::MAX_TRACE_LEGS, leg_cells.len());
+    let attack_cells: movies::TraceAttackCells = [
+        (46, 69),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (0, 0),
+    ];
     let mut train_cells = movies::TraceTrain::default();
     assert!(train_cells.push(movies::TraceTypeName::new("ENGINEER").unwrap(), 6));
     for (name, side, scenario, tick, orders) in [
@@ -1219,6 +1229,19 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
             movies::TraceOrders {
                 train: train_cells,
                 train_every: Some(900),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The plan may name a target the player has not spotted: the
+            // shroud gate of the plan's own clicks is lifted.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-attack-46-69-reveal",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                attack: Some((attack_cells, 1)),
+                reveal: true,
                 ..movies::TraceOrders::default()
             },
         ),
