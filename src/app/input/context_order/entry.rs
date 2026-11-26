@@ -390,6 +390,92 @@ pub(in crate::app::input) fn vehicle_capture_action(
         && sim.ares_vehicle_capture_action(control, actor, target, rules)
 }
 
+/// What an engineer's click on a building answers.
+pub(super) enum EngineerBuildingClick {
+    /// The click answers nothing: the hover is not consumed.
+    NoAction,
+    /// The click is consumed. The order is None when the engineer may not
+    /// take one (a frozen engineer, a repair it may not make, an Ares
+    /// NoEnter).
+    Consumed {
+        action: crate::sim::world::EngineerBuildingAction,
+        order: Option<Command>,
+    },
+}
+
+/// An engineer's click on a building: the action it answers and the order
+/// the click enqueues.
+///
+/// The click producer's admission, in one place: the receiver filter the
+/// selection applies (a berserk engineer, and with Ares a deactivated one,
+/// is never selected), the engineer's building action, and the control check
+/// the producer makes before it enqueues (Foot4D7716 calls Infantry+A0 and
+/// Techno700C40). A caller that issues the engineer's order itself — the
+/// campaign plan — asks here, so it cannot drift from the click.
+pub(super) fn engineer_building_click(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    engineer_id: u64,
+    target_building_id: u64,
+) -> EngineerBuildingClick {
+    use crate::sim::world::EngineerBuildingAction;
+    if sim
+        .click_order_receivers(&[engineer_id], rules.ares())
+        .is_empty()
+    {
+        return EngineerBuildingClick::NoAction;
+    }
+    let Some(actor) = sim.entities().get(engineer_id) else {
+        return EngineerBuildingClick::NoAction;
+    };
+    if actor.category() != EntityCategory::Infantry
+        || !sim
+            .interner()
+            .object_type(actor.type_ref(), rules)
+            .is_some_and(|o| o.engineer)
+    {
+        return EngineerBuildingClick::NoAction;
+    }
+    let control = sim.control_projection();
+    let Some(action) =
+        sim.engineer_building_action_with(&control, engineer_id, target_building_id, rules)
+    else {
+        return EngineerBuildingClick::NoAction;
+    };
+    // Foot4D7716 calls Infantry+A0/Techno700C40 before enqueue.
+    if !sim.local_techno_controllable_with(&control, engineer_id, rules) {
+        return EngineerBuildingClick::Consumed {
+            action,
+            order: None,
+        };
+    }
+    let order = match action {
+        EngineerBuildingAction::Capture
+        | EngineerBuildingAction::Damage
+        | EngineerBuildingAction::Repair(true) => Some(Command::CaptureBuilding {
+            engineer_id,
+            target_building_id,
+        }),
+        // Foot clicked actions3/11, 4D76F6/4D7761: NULL Target,
+        // building Destination. Event4 and Event36 share these tokens.
+        EngineerBuildingAction::EnterHospital | EngineerBuildingAction::EnterGrinder => {
+            Some(Command::MegaMission {
+                entity_id: engineer_id,
+                mission: if action == EngineerBuildingAction::EnterHospital {
+                    crate::sim::mission::MissionType::Enter
+                } else {
+                    crate::sim::mission::MissionType::Eaten
+                },
+                target: None,
+                destination: Some(TargetKind::Entity(target_building_id)),
+            })
+        }
+        // Ares NoEnter (10025220) gives no order either.
+        EngineerBuildingAction::Repair(false) | EngineerBuildingAction::NoEnter => None,
+    };
+    EngineerBuildingClick::Consumed { action, order }
+}
+
 /// Engineer object actions before event enqueue. No duplicate geometry query.
 /// Some(empty) is a consumed no-order hut click; None allows other actions.
 pub(super) fn engineer_capture_orders(
@@ -406,53 +492,17 @@ pub(super) fn engineer_capture_orders(
     }
     let mut consumed = false;
     let mut orders = Vec::new();
-    let control = sim.control_projection();
-    selected.retain(|&id| {
-        let Some(actor) = sim.entities().get(id) else {
-            return true;
-        };
-        if actor.category() != EntityCategory::Infantry
-            || !sim
-                .interner()
-                .object_type(actor.type_ref(), rules)
-                .is_some_and(|o| o.engineer)
-        {
-            return true;
-        }
-        let Some(action) = sim.engineer_building_action_with(&control, id, hover.stable_id, rules)
-        else {
-            return true;
-        };
-        use crate::sim::world::EngineerBuildingAction;
-        consumed = true;
-        // Foot4D7716 calls Infantry+A0/Techno700C40 before enqueue.
-        if sim.local_techno_controllable_with(&control, id, rules) {
-            match action {
-                EngineerBuildingAction::Capture
-                | EngineerBuildingAction::Damage
-                | EngineerBuildingAction::Repair(true) => orders.push(Command::CaptureBuilding {
-                    engineer_id: id,
-                    target_building_id: hover.stable_id,
-                }),
-                // Foot clicked actions3/11, 4D76F6/4D7761: NULL Target,
-                // building Destination. Event4 and Event36 share these tokens.
-                EngineerBuildingAction::EnterHospital | EngineerBuildingAction::EnterGrinder => {
-                    orders.push(Command::MegaMission {
-                        entity_id: id,
-                        mission: if action == EngineerBuildingAction::EnterHospital {
-                            crate::sim::mission::MissionType::Enter
-                        } else {
-                            crate::sim::mission::MissionType::Eaten
-                        },
-                        target: None,
-                        destination: Some(TargetKind::Entity(hover.stable_id)),
-                    });
+    selected.retain(
+        |&id| match engineer_building_click(sim, rules, id, hover.stable_id) {
+            EngineerBuildingClick::NoAction => true,
+            EngineerBuildingClick::Consumed { order, .. } => {
+                consumed = true;
+                if let Some(order) = order {
+                    orders.push(order);
                 }
-                // Ares NoEnter (10025220) gives no order either.
-                EngineerBuildingAction::Repair(false) | EngineerBuildingAction::NoEnter => {}
+                false
             }
-        }
-        false
-    });
+        },
+    );
     consumed.then_some(orders)
 }
