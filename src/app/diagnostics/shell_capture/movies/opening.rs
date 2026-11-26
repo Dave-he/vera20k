@@ -20,11 +20,11 @@ pub type TraceCaptureCells = [(u16, u16); MAX_TRACE_CAPTURE_CELLS];
 /// How many capture cells a trigger trace may name.
 pub const MAX_TRACE_CAPTURE_CELLS: usize = 8;
 
-/// The enemy buildings a trigger trace may name, in the order it named them.
+/// The enemy objects a trigger trace may name, in the order it named them.
 pub type TraceAttackCells = [(u16, u16); MAX_TRACE_ATTACK_CELLS];
 
-/// How many enemy buildings a trigger trace may name.
-pub const MAX_TRACE_ATTACK_CELLS: usize = 8;
+/// How many enemy objects a trigger trace may name.
+pub const MAX_TRACE_ATTACK_CELLS: usize = 32;
 
 /// The legs a trigger trace may name: the tick each starts on and its cell.
 pub type TraceLegs = [(u64, (u16, u16)); MAX_TRACE_LEGS];
@@ -1986,6 +1986,7 @@ impl OpeningCapture {
                 .runtime()
                 .context("campaign runtime")?;
             let sim = &runtime.simulation;
+            let viewer = sim.session().current_house();
             let mut targets = Vec::new();
             let mut probe = Vec::new();
             for &cell in cells {
@@ -1993,20 +1994,26 @@ impl OpeningCapture {
                     sim.occupancy()
                         .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground);
                 let picked = plan_pick(state, reveal, cell);
-                let target = building.filter(|&id| {
-                    sim.entities()
-                        .get(id)
-                        .is_some_and(|entity| entity.is_ai_alive())
-                });
+                let facts = |id: u64| {
+                    sim.entities().get(id).map(|entity| PlanObject {
+                        id,
+                        alive: entity.is_ai_alive(),
+                        structure: entity.category()
+                            == crate::map::entities::EntityCategory::Structure,
+                        own: Some(entity.owner()) == viewer,
+                    })
+                };
+                let target =
+                    plan_attack_target(building.and_then(&facts), picked.and_then(&facts));
                 let duplicate = targets.iter().any(|(id, _, _)| Some(*id) == target);
-                let reason = if building.is_none() {
-                    "no building on the cell"
+                let reason = if building.is_none() && picked.is_none() {
+                    "nothing on the cell"
                 } else if target.is_none() {
-                    "the building is not alive"
+                    "the object on the cell is not alive"
                 } else if picked != target {
-                    "the click does not pick this building"
+                    "the click does not pick this object"
                 } else if duplicate {
-                    "the cell names a building another cell already names"
+                    "the cell names an object another cell already names"
                 } else {
                     "admitted"
                 };
@@ -3090,6 +3097,37 @@ fn plan_pick(state: &AppState, reveal: bool, cell: (u16, u16)) -> Option<u64> {
     }
 }
 
+/// What the plan needs to know about an object on a named cell.
+#[derive(Clone, Copy)]
+struct PlanObject {
+    id: u64,
+    /// The object is still there and still has health.
+    alive: bool,
+    /// The object is a building.
+    structure: bool,
+    /// The player owns the object.
+    own: bool,
+}
+
+/// The object a plan's cell names.
+///
+/// A building on the cell is the target. A cell with no building names the
+/// unit the player's own click picked there, so a plan can order an attack
+/// on a unit as well as on a building. The player's own objects are never
+/// named.
+fn plan_attack_target(building: Option<PlanObject>, picked: Option<PlanObject>) -> Option<u64> {
+    if let Some(building) = building
+        && building.alive
+    {
+        return Some(building.id);
+    }
+    let picked = picked?;
+    if picked.alive && !picked.structure && !picked.own {
+        return Some(picked.id);
+    }
+    None
+}
+
 fn player_group_units(
     state: &AppState,
     reserve_engineers: bool,
@@ -3340,6 +3378,45 @@ mod tests {
             },
         };
         assert_eq!(OpeningCapture::destination_for(&push, 1), Some((112, 120)));
+    }
+
+    #[test]
+    fn a_named_cell_attacks_the_building_on_it_or_the_unit_it_picks() {
+        let building = PlanObject {
+            id: 7,
+            alive: true,
+            structure: true,
+            own: false,
+        };
+        let unit = PlanObject {
+            id: 9,
+            alive: true,
+            structure: false,
+            own: false,
+        };
+        let own_unit = PlanObject {
+            id: 11,
+            alive: true,
+            structure: false,
+            own: true,
+        };
+        let dead_building = PlanObject {
+            id: 13,
+            alive: false,
+            structure: true,
+            own: false,
+        };
+        // A building on the cell is the target.
+        assert_eq!(plan_attack_target(Some(building), Some(building)), Some(7));
+        // A cell with no building names the unit the click picked.
+        assert_eq!(plan_attack_target(None, Some(unit)), Some(9));
+        // The player's own unit is never named.
+        assert_eq!(plan_attack_target(None, Some(own_unit)), None);
+        // A dead building leaves the cell to the unit the click picked.
+        assert_eq!(plan_attack_target(Some(dead_building), Some(unit)), Some(9));
+        // An empty cell names nothing.
+        assert_eq!(plan_attack_target(None, None), None);
+        assert_eq!(plan_attack_target(Some(dead_building), None), None);
     }
 
     #[test]

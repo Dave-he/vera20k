@@ -79,7 +79,7 @@ const CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE: &str = "campaign-all1-first-live-fram
 /// <X>-<Y>` clicks a superweapon at a cell once its cameo can fire,
 /// `-launch-at-<TICK>` delays that click, and `-c4-<X>-<Y>` names the cell
 /// of the building a C4 carrier sabotages. `-c4-at-<TICK>` delays that order.
-/// `-attack-<X>-<Y>[,<X>-<Y>...]` names the cells of the enemy buildings the
+/// `-attack-<X>-<Y>[,<X>-<Y>...]` names the cells of the enemy objects the
 /// player's units attack, and `-attack-at-<TICK>` delays that order.
 const CHECKPOINT_CAMPAIGN_TRIGGER_TRACE_PREFIX: &str = "campaign-trigger-trace-";
 const CHECKPOINT_CAMPAIGN_SOV1_FIRST_LIVE: &str = "campaign-sov1-first-live-frame";
