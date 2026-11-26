@@ -39,6 +39,10 @@ fn intern_in_sim(sim_runtime: &mut SimHost, s: &str) -> InternedId {
 /// Each copy is the same deterministic command, so several of them replay and
 /// hash exactly like repeated clicks. All of them carry the current tick, so
 /// they execute in one frame and in issue order.
+///
+/// The count is how many copies the bounded input queue accepted. The batch
+/// stops at the first refusal, as the player's own build repeat does, and
+/// posts the ordinary backpressure notice.
 pub(crate) fn queue_build_by_type(
     platform: &PlatformState,
     renderer: &RendererState,
@@ -52,9 +56,9 @@ pub(crate) fn queue_build_by_type(
     settings: &RetailOptionsProfile,
     type_id: &str,
     repeat: u32,
-) {
+) -> u32 {
     let Some(owner) = preferred_command_owner(&match_state.sim_runtime) else {
-        return;
+        return 0;
     };
     let type_interned = intern_in_sim(&mut match_state.sim_runtime, type_id);
     let mut queued = 0u32;
@@ -98,6 +102,7 @@ pub(crate) fn queue_build_by_type(
         type_id,
         queued
     );
+    queued
 }
 
 pub(crate) fn suspend_build(

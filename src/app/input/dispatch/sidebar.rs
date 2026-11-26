@@ -456,20 +456,22 @@ fn sidebar_cameo_press(
                         );
                     }
                 }
-                None => queue_build_by_type(
-                    platform,
-                    renderer,
-                    diag,
-                    frontend,
-                    match_state,
-                    rules_source,
-                    shell_rules,
-                    strings,
-                    sounds,
-                    settings,
-                    type_id,
-                    repeat,
-                ),
+                None => {
+                    queue_build_by_type(
+                        platform,
+                        renderer,
+                        diag,
+                        frontend,
+                        match_state,
+                        rules_source,
+                        shell_rules,
+                        strings,
+                        sounds,
+                        settings,
+                        type_id,
+                        repeat,
+                    );
+                }
             }
         }
         Some(sidebar_eva::CameoOrder::Suspend) => {
