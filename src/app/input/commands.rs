@@ -204,6 +204,27 @@ pub(super) fn visible_object_under_point(
     world_x: f32,
     world_y: f32,
 ) -> Option<u64> {
+    object_under_point(
+        config,
+        match_state,
+        rules,
+        world_x,
+        world_y,
+        match_state.sandbox_full_visibility,
+    )
+}
+
+/// The same picker with the shroud gate set by the caller. The game's own
+/// clicks keep the gate; a plan may name a target the player has not
+/// spotted.
+fn object_under_point(
+    config: &crate::app::config::Config,
+    match_state: &MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    world_x: f32,
+    world_y: f32,
+    ignore_visibility: bool,
+) -> Option<u64> {
     let sim = match_state.sim_runtime.runtime().map(|rt| &rt.simulation)?;
     let owner = preferred_local_owner(match_state)?;
     crate::app::input::entity_pick::hover_target_at_point(
@@ -211,7 +232,7 @@ pub(super) fn visible_object_under_point(
         world_x,
         world_y,
         &owner,
-        match_state.sandbox_full_visibility,
+        ignore_visibility,
     )
     .map(|hover| hover.stable_id)
 }
@@ -972,6 +993,28 @@ pub(crate) fn picked_object_at_cell(
         .level;
     let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
     visible_object_under_point(config, match_state, rules, x, y)
+}
+
+/// The object a plan's own click at the centre of `cell` picks, whether or
+/// not the player has spotted it. A plan may order an attack on a building
+/// the player has not seen yet: the order is the same ordinary order the
+/// player would give, and only the shroud gate of the pick is lifted. The
+/// game's own clicks keep that gate.
+pub(crate) fn picked_object_at_cell_ignoring_shroud(
+    config: &crate::app::config::Config,
+    match_state: &MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
+    cell: (u16, u16),
+) -> Option<u64> {
+    let level = match_state
+        .sim_runtime
+        .runtime()?
+        .simulation
+        .resolved_terrain()?
+        .cell(cell.0, cell.1)?
+        .level;
+    let (x, y) = crate::app::input::camera::cell_centre_world_point(cell.0, cell.1, level);
+    object_under_point(config, match_state, rules, x, y, true)
 }
 
 /// Apply the tactical pointer gate at the projected center of a plan cell.
