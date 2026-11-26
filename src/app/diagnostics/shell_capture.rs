@@ -72,7 +72,9 @@ const CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE: &str = "campaign-all1-first-live-fram
 /// records trigger Springs from a retail mission. `-push` orders an attack-move
 /// and `-capture` names the buildings the probe captures, in order. The two
 /// segments may come in either order; the push cell and the capture cells
-/// name different places. `-train-<TYPE>-<N>` trains units, `-launch-<TYPE>-
+/// name different places. `-train-<TYPE>-<N>` trains units and
+/// `-train-every-<TICKS>` repeats that training batch on that interval,
+/// `-launch-<TYPE>-
 /// <X>-<Y>` clicks a superweapon at a cell once its cameo can fire,
 /// `-launch-at-<TICK>` delays that click, and `-c4-<X>-<Y>` names the cell
 /// of the building a C4 carrier sabotages. `-c4-at-<TICK>` delays that order.
@@ -2044,6 +2046,7 @@ fn parse_u32(value: String, flag: &str) -> Result<u32> {
 /// the `-push-<X>-<Y>` cell, the `-capture-<X>-<Y>[,<X>-<Y>...]` cell list,
 /// the `-legs-<tick>-<X>-<Y>[,<tick>-<X>-<Y>...]` leg list, the
 /// `-train-<TYPE>-<N>[,<TYPE>-<N>...]` unit list, the
+/// `-train-every-<TICKS>` interval the training batch repeats on, the
 /// `-capture-after-<TICK>` delay, the `-launch-<TYPE>-<X>-<Y>` superweapon
 /// click when ready, the `-launch-at-<TICK>` delay before that click, the
 /// `-c4-<X>-<Y>` cell of the building a C4 carrier sabotages, the
@@ -2062,7 +2065,14 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         .find(|at| Some(*at) != capture_after_at);
     let push_at = value.find("-push-");
     let legs_at = value.find("-legs-");
-    let train_at = value.find("-train-");
+    // The training list and its repeat interval both start with "-train-",
+    // so the list is the "-train-" that is not the start of
+    // "-train-every-".
+    let train_every_at = value.find("-train-every-");
+    let train_at = value
+        .match_indices("-train-")
+        .map(|(at, _)| at)
+        .find(|at| Some(*at) != train_every_at);
     let film_at = value.find("-film-");
     // The launch and its delay both start with "-launch-", so the launch is
     // the "-launch-" that is not the start of "-launch-at-".
@@ -2090,6 +2100,7 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         capture_at,
         legs_at,
         train_at,
+        train_every_at,
         capture_after_at,
         film_at,
         launch_at,
@@ -2141,6 +2152,20 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
             .get(start..end_of(index))
             .context("trigger trace -train list is missing")?;
         orders.train = parse_trace_train(list)?;
+    }
+    if let Some(index) = train_every_at {
+        let start = index + "-train-every-".len();
+        let every = value
+            .get(start..end_of(index))
+            .context("trigger trace -train-every interval is missing")?;
+        let every: u64 = every
+            .parse()
+            .context("trigger trace -train-every interval")?;
+        ensure!(
+            every > 0,
+            "trigger trace -train-every interval must be positive"
+        );
+        orders.train_every = Some(every);
     }
     if let Some(index) = capture_after_at {
         let start = index + "-capture-after-".len();
@@ -3517,4 +3542,3 @@ struct EntrySequenceFrameManifest {
 
 #[cfg(all(test, tests_app))]
 mod tests;
-

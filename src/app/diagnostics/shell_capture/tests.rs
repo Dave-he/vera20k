@@ -1210,6 +1210,19 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
             },
         ),
         (
+            // The training batch may repeat on an interval, so a base the
+            // map builds later still gets the order.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-train-ENGINEER-6-train-every-900",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                train: train_cells,
+                train_every: Some(900),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
             // The screenshot interval is a player order as well: it names
             // the pictures the run leaves of the same battle.
             "campaign-trigger-trace-ALL01UMD-tick-18000-film-300",
