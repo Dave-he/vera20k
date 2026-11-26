@@ -20,7 +20,7 @@ use crate::sim::cell_rect::{CellRef, get_cellclass_fallback_leptons};
 use crate::sim::movement::ground_pose::{corrected_deck_z, z_at_height};
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::world::Simulation;
-use crate::util::lepton::{UnsupportedGroundSlope, ground_height_leptons};
+use crate::util::lepton::ground_height_leptons_clamped;
 use crate::util::native_x87::NativeF32Bits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -76,7 +76,7 @@ fn ground_height_for_selection(
     selection: &SelectedSparkCell<'_>,
     world_x: i32,
     world_y: i32,
-) -> Result<i32, SparkWorldError> {
+) -> i32 {
     debug_assert_eq!(selection.role, SparkCellSelectionRole::Ground);
     let (level, slope_type) = match &selection.cell {
         CellRef::Real(cell) => (cell.level, cell.slope_type),
@@ -85,8 +85,7 @@ fn ground_height_for_selection(
             (snapshot.level as u8, snapshot.slope_type)
         }
     };
-    ground_height_leptons(level, slope_type, world_x, world_y)
-        .map_err(|UnsupportedGroundSlope(slope)| SparkWorldError::UnsupportedSlope(slope))
+    ground_height_leptons_clamped(level, slope_type, world_x, world_y)
 }
 
 /// Constructor-only terrain query. Missing terrain retains the pre-existing
@@ -97,15 +96,15 @@ fn ground_height_for_selection(
 /// CellClass::GetGroundHeight @ 0x00578080 once for the comparison and again
 /// only when the input Z is at or below the first result.
 pub(super) fn constructor_ground_height(
-    sim: &Simulation,
+    terrain: Option<&ResolvedTerrainGrid>,
     world_x: i32,
     world_y: i32,
 ) -> Result<Option<i32>, SparkWorldError> {
-    let Some(terrain) = sim.resolved_terrain.as_ref() else {
+    let Some(terrain) = terrain else {
         return Ok(None);
     };
     let selected = select_cell(terrain, SparkCellSelectionRole::Ground, world_x, world_y);
-    ground_height_for_selection(&selected, world_x, world_y).map(Some)
+    Ok(Some(ground_height_for_selection(&selected, world_x, world_y)))
 }
 
 fn selected_bridge_z(
@@ -124,11 +123,12 @@ fn selected_bridge_z(
 
 /// SmokeMove62D3F0 queries the OLD cell and reads ground only if that
 /// selected real/dummy cell has a live structural bridge. No overlay lookup.
+/// Without terrain (fixtures) there is no deck.
 pub(super) fn smoke_bridge_deck(
-    sim: &Simulation,
+    terrain: Option<&ResolvedTerrainGrid>,
     coords: IVec3,
 ) -> Result<Option<i32>, SparkWorldError> {
-    let Some(terrain) = sim.resolved_terrain.as_ref() else {
+    let Some(terrain) = terrain else {
         return Ok(None);
     };
     let cell = select_cell(terrain, SparkCellSelectionRole::Cell, coords.x, coords.y);
@@ -136,7 +136,7 @@ pub(super) fn smoke_bridge_deck(
         return Ok(None);
     }
     let ground = select_cell(terrain, SparkCellSelectionRole::Ground, coords.x, coords.y);
-    let ground_z = ground_height_for_selection(&ground, coords.x, coords.y)?;
+    let ground_z = ground_height_for_selection(&ground, coords.x, coords.y);
     Ok(Some(selected_bridge_z(terrain, &cell, ground_z)))
 }
 
@@ -206,7 +206,7 @@ impl<'a> SparkCollisionWorld<'a> {
             &candidate_ground,
             motion.candidate_coords.x,
             motion.candidate_coords.y,
-        )?;
+        );
 
         let candidate_cell = select(
             SparkCellSelectionRole::Cell,
@@ -402,7 +402,7 @@ pub(super) fn ares_spark_dies(
         return Ok(false);
     };
     let ground = select_cell(terrain, SparkCellSelectionRole::Ground, new.x, new.y);
-    let floor = ground_height_for_selection(&ground, new.x, new.y)?;
+    let floor = ground_height_for_selection(&ground, new.x, new.y);
     if new.z < floor {
         return Ok(true);
     }
@@ -483,8 +483,8 @@ pub(super) mod tests {
 
     pub(in crate::sim::particles) fn one_cell_sim(cell: ResolvedTerrainCell) -> Simulation {
         let mut sim = Simulation::new();
-        sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(1, 1, vec![cell]));
-        sim.overlay_grid = Some(OverlayGrid::new(1, 1));
+        *sim.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(1, 1, vec![cell]));
+        *sim.overlay_grid = Some(OverlayGrid::new(1, 1));
         sim
     }
 
@@ -782,7 +782,7 @@ pub(super) mod tests {
     #[test]
     fn gsi_04_03_dummy_structural_no_crossing_skips_old_and_slope_selection() {
         let mut sim = one_cell_sim(terrain_cell(0, 0));
-        sim.overlay_grid = None;
+        *sim.overlay_grid = None;
         let terrain = sim.resolved_terrain.as_ref().unwrap();
         terrain
             .shared_cell_dummy()
@@ -816,7 +816,7 @@ pub(super) mod tests {
     #[test]
     fn gsi_04_03_overlay_and_slope_dependencies_are_lazy() {
         let mut sim = one_cell_sim(terrain_cell(0, 0));
-        sim.overlay_grid = None;
+        *sim.overlay_grid = None;
         let rules = empty_rules();
         let world = SparkCollisionWorld::new(&sim, &rules).unwrap();
 
@@ -847,7 +847,7 @@ pub(super) mod tests {
             None,
             CellListInsertion::AppendBuilding,
         );
-        corrupt.overlay_grid = None;
+        *corrupt.overlay_grid = None;
         let world = SparkCollisionWorld::new(&corrupt, &rules).unwrap();
         assert!(
             world
@@ -861,7 +861,7 @@ pub(super) mod tests {
 
         let mut accepted = one_cell_sim(terrain_cell(0, 0));
         add_building(&mut accepted, 1, "Solid");
-        accepted.overlay_grid = None;
+        *accepted.overlay_grid = None;
         let facts = SparkCollisionWorld::new(&accepted, &rules)
             .unwrap()
             .query(motion_between(IVec3::new(0, 0, 100), IVec3::new(0, 0, 100)))
@@ -884,7 +884,7 @@ pub(super) mod tests {
         let anchor = terrain.native_cell_identity((0, 0));
         terrain.set_authored_high_bridge_deck(anchor, 10);
         let mut sim = Simulation::new();
-        sim.resolved_terrain = Some(terrain);
+        *sim.resolved_terrain = Some(terrain);
         let rules = empty_rules();
         let motion = motion_between(IVec3::new(255, 0, 1050), IVec3::new(256, 0, 1030));
         let world = SparkCollisionWorld::new(&sim, &rules).unwrap();
@@ -893,7 +893,7 @@ pub(super) mod tests {
         assert_eq!(collision.committed_coords.z, 1040);
         assert!(ares_spark_dies(&sim, &rules, motion.old_coords, motion.candidate_coords).unwrap());
         assert_eq!(
-            smoke_bridge_deck(&sim, motion.old_coords).unwrap(),
+            smoke_bridge_deck(sim.resolved_terrain.as_ref(), motion.old_coords).unwrap(),
             Some(1040)
         );
     }
@@ -911,7 +911,7 @@ pub(super) mod tests {
             None,
             CellListInsertion::AppendBuilding,
         );
-        sim.overlay_grid = None;
+        *sim.overlay_grid = None;
         let rules = empty_rules();
         let world = SparkCollisionWorld::new(&sim, &rules).unwrap();
         let motion = motion_between(IVec3::new(0, 0, 500), IVec3::new(0, 0, 100));
@@ -940,7 +940,7 @@ pub(super) mod tests {
             ResolvedTerrainGrid::from_cells(2, 1, vec![terrain_cell(0, 0), terrain_cell(1, 0)]);
         terrain.test_set_native_allocated_cells(&[(0, 0)]);
         let mut sim = Simulation::new();
-        sim.resolved_terrain = Some(terrain);
+        *sim.resolved_terrain = Some(terrain);
         let rules = empty_rules();
         let world = SparkCollisionWorld::new(&sim, &rules).unwrap();
 
@@ -963,7 +963,7 @@ pub(super) mod tests {
         add_building(&mut sim, 1, "Deployable");
         // Original62C88A branches on a null Building, not on its later virtual80
         // answer. A nonnull excluded Building must suppress even a wall read.
-        sim.overlay_grid = None;
+        *sim.overlay_grid = None;
         let facts = SparkCollisionWorld::new(&sim, &rules)
             .unwrap()
             .query(motion_at(0, 0))

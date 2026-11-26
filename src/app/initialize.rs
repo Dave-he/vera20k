@@ -226,6 +226,30 @@ fn startup_asset_or_error<T>(result: Result<T>, error: &mut Option<String>) -> O
     }
 }
 
+/// The process Rules the startup needs, and the compatibility projection.
+///
+/// A rules file the game cannot read is outside data: the startup keeps the
+/// error card, so the shell says what failed instead of opening a menu that
+/// starts games with no rules, and no mod is blamed for it.
+fn load_startup_rules(
+    process_assets: &mut crate::app::process_assets::ProcessAssets,
+    assets: &crate::assets::asset_manager::AssetManager,
+    error: &mut Option<String>,
+) -> (
+    Option<crate::rules::ruleset::RuleSet>,
+    Option<crate::rules::ini_parser::IniFile>,
+) {
+    startup_asset_or_error(
+        process_assets
+            .initialize_sources_if_needed(assets)
+            .map_err(|error| {
+                anyhow::Error::msg(error).context(crate::i18n::tr("VERA:RulesLoadFailed"))
+            }),
+        error,
+    )
+    .unwrap_or((None, None))
+}
+
 /// A startup failure in the language in use, for the error card.
 ///
 /// `std::io::Error`'s own message is in the host's language, which need not
@@ -382,7 +406,23 @@ impl App {
             });
         let mut game_config = startup_asset_or_error(game_config, &mut main_menu_shell_error);
         if let Some(config) = &game_config {
-            crate::map::source::set_downloaded_maps_dir(config.paths.downloaded_maps_dir());
+            let maps_dir = config.paths.downloaded_maps_dir();
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            if let Err(error) = crate::map::installed::install_desktop_map(&maps_dir) {
+                log::warn!(
+                    "Could not install {} in {}: {error}",
+                    crate::map::installed::ARCTIC_MAP,
+                    maps_dir.display()
+                );
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if crate::app::app_bundle::package_path().is_some()
+                && let Err(error) =
+                    crate::assets::ice_pack::install_editor_files(config.paths.settings_dir())
+            {
+                log::warn!("Could not copy the installed terrain files for the map editor: {error}");
+            }
+            crate::map::source::set_downloaded_maps_dir(maps_dir);
             crate::render::locomotor_visual::set_high_terrain_building_lift(
                 config.graphics.high_terrain_building_lift,
             );
@@ -878,15 +918,12 @@ impl App {
             .with_ares_setting(ares_setting)
             .with_kratos_setting(kratos_setting);
             process_assets.csf = startup_csf;
-            let (startup_rules, startup_rules_projection) = startup_asset_manager
-                .as_ref()
-                .and_then(|assets| {
-                    process_assets
-                        .initialize_sources_if_needed(assets)
-                        .map_err(|error| log::warn!("Startup sources unavailable: {error}"))
-                        .ok()
-                })
-                .unwrap_or((None, None));
+            let (startup_rules, startup_rules_projection) = match startup_asset_manager.as_ref() {
+                Some(assets) => {
+                    load_startup_rules(&mut process_assets, assets, &mut main_menu_shell_error)
+                }
+                None => (None, None),
+            };
             // Return to the host only after the process Rules registry is complete.
             InitializationStep::pending(window.clone(), move || {
                 if let Some(assets) = startup_asset_manager.as_mut() {
@@ -1501,7 +1538,7 @@ impl App {
                 Self::sync_zoom_pass(&mut state);
                 Self::sync_present_mode(&mut state);
                 #[cfg(feature = "telemetry-dashboard")]
-                attach_dashboard(&mut state);
+                attach_dashboard(&mut state.diag);
 
                 // The developer shortcut carries an authored-map sandbox through
                 // the unverified legacy Battle loader. It has no artificial AI
@@ -1524,7 +1561,11 @@ impl App {
                     crate::app::loading::pump::begin_loading(&mut state, request);
                 }
 
-                crate::app::mods::finish_start(&mut state, external_launch);
+                crate::app::mods::finish_start(
+                    &mut state.frontend,
+                    &state.process_assets,
+                    external_launch,
+                );
                 Ok(InitializationStep::Ready(Box::new(state), Vec::new()))
             })
         })
@@ -1645,6 +1686,39 @@ mod tests {
             startup_asset_or_error::<()>(Err(anyhow::anyhow!("later artwork failure")), &mut error);
             assert_eq!(error.as_deref(), Some(first.as_str()));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_rules_file_the_game_cannot_read_keeps_the_startup_error_screen() {
+        // The rules file is outside data: a game whose RULESMD.INI cannot be
+        // read must say so on the error card instead of opening a menu that
+        // starts games with no rules.
+        let root = std::env::temp_dir().join(format!("vera-startup-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = AssetManager::from_loose_root_for_test(&root);
+        let mut process_assets = crate::app::process_assets::ProcessAssets::new(
+            crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
+            false,
+        );
+        let mut error = None;
+        let (rules, projection) = load_startup_rules(&mut process_assets, &assets, &mut error);
+        assert!(rules.is_none());
+        assert!(projection.is_none());
+        let text = error
+            .clone()
+            .expect("the error screen must receive the failure");
+        // The card tells the player in the language in use, and names the
+        // file whose failure is the diagnosis.
+        assert!(
+            text.contains(&crate::i18n::tr("VERA:RulesLoadFailed")),
+            "{text}"
+        );
+        assert!(text.contains("rulesmd.ini"), "{text}");
+        // Later failures must not replace the original diagnosis.
+        startup_asset_or_error::<()>(Err(anyhow::anyhow!("later artwork failure")), &mut error);
+        assert_eq!(error.as_deref(), Some(text.as_str()));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1972,8 +2046,8 @@ mod tests {
 
 /// The credential is printed only to the local terminal, outside captured logs.
 #[cfg(feature = "telemetry-dashboard")]
-fn attach_dashboard(state: &mut crate::app::AppState) {
-    state.diag.telemetry_server = match crate::app::telemetry_server::start_from_env() {
+fn attach_dashboard(diag: &mut crate::app::diagnostics::state::DiagnosticsState) {
+    diag.telemetry_server = match crate::app::telemetry_server::start_from_env() {
         Some(Ok(server)) => {
             crate::util::logging::enable_telemetry_capture();
             #[cfg(feature = "debug-tools")]

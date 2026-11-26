@@ -377,6 +377,9 @@ impl Simulation {
                 frame_effects,
             );
             crate::sim::ai_base_building::update_production_choices(self, rules, owner, registry);
+            // VERA's own computer player, when a game's `[VeraAI]` section
+            // turns it on: the tactics above the native build queue.
+            crate::sim::vera_ai::update_vera_ai(self, rules, owner, frame_effects);
             generated.extend(self.recheck_house_tech_tree(owner, rules, frame_effects));
             if let Some(house) = self.houses.get_mut(&owner) {
                 house.release_repair_latch(self.session.binary_frame());
@@ -570,10 +573,11 @@ impl Simulation {
         // The sidebar part is the app's: PlayerPtr's beacons, command bar and
         // chat mask (0x004FC1BD..0x004FC23E, an observer's too), and the bar's
         // reopening by any defeat that ends the match (0x004FC591..0x004FC59F).
+        let match_decided = self.multiplayer_decision().is_some();
         self.lifecycle_outputs
             .emit(super::LifecycleOutput::MultiplayerHouseDefeated {
                 owner,
-                match_decided: self.multiplayer_decision().is_some(),
+                match_decided,
             });
         let planning_commit = if self.session.current_house() == Some(owner) {
             // Original gamemd:4FC1EE ->637A10, before Session+300/reveal

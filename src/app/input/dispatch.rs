@@ -25,6 +25,9 @@ use crate::app::input::entity_pick::{
     pick_entity_at_point,
 };
 use crate::app::input::precedence::{ModalPage, modal_page};
+use crate::app::input::state::MatchInputState;
+use crate::app::input::state::TacticalRelease;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::types::OrderMode;
 #[cfg(test)]
 use crate::sim::command::Command;
@@ -131,7 +134,7 @@ pub(crate) fn handle_mouse_input(
         return;
     }
     handle_mouse_input_inner(state, button, btn_state);
-    super::commands::reconcile_paid_super_weapon_cursor(state);
+    super::commands::reconcile_paid_super_weapon_cursor(&mut state.match_state);
 }
 
 fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state: ElementState) {
@@ -147,7 +150,7 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
         Some(ModalPage::NetworkWait) => {
             if !pressed {
                 state.match_state.input.cancel_tactical_drag();
-                crate::app::input::chrome_input::cancel(state);
+                crate::app::input::chrome_input::cancel(&mut state.match_state.match_presentation);
             }
             crate::app::input::connection::mouse(state, button, pressed);
             return;
@@ -162,7 +165,9 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     }
     // VERA: in the layout edit mode the mouse moves the interface's parts and
     // reaches nothing else in the match.
-    if crate::app::input::layout_edit::active(state) && !state.match_state.paused() {
+    if crate::app::input::layout_edit::active(&state.match_state.match_presentation)
+        && !state.match_state.paused()
+    {
         crate::app::input::layout_edit::mouse(state, button, pressed);
         return;
     }
@@ -183,7 +188,7 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
         // pause with neither drops it here.
         if !pressed {
             state.match_state.input.cancel_tactical_drag();
-            crate::app::input::chrome_input::cancel(state);
+            crate::app::input::chrome_input::cancel(&mut state.match_state.match_presentation);
         }
         match state.match_state.match_presentation.in_game_menu {
             crate::ui::pause_menu::InGameMenuState::Page => {
@@ -205,14 +210,20 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     }
     // ScrollHandleMouse6930A0 refuses ordinary pointer messages while the
     // Scenario input lock is active; capture cancellation already ran in46.
-    if crate::app::input::campaign_input::is_locked(state) {
+    if crate::app::input::campaign_input::is_locked(&state.match_state) {
         return;
     }
     // The stock tactical handler has no middle-button case. VERA's optional
     // wheel zoom takes a press over the battlefield as its reset.
     if button == MouseButton::Middle {
         if pressed {
-            crate::app::input::camera::middle_press_resets_view_distance(state);
+            crate::app::input::camera::middle_press_resets_view_distance(
+                &state.platform,
+                &state.renderer,
+                &state.frontend.screen,
+                &mut state.match_state,
+                &state.persistence,
+            );
         }
         return;
     }
@@ -272,15 +283,17 @@ const TYPE_SELECT_TAP_ACTION_LINE_POLICY: SelectionActionLinePolicy =
 /// cannot bypass WhatAction: Ctrl+Shift cancels the selection modifier, and
 /// Shift over bare ground is still Move (Techno700706..70071B/700B03).
 /// The context owner returns a selection click for Shift over an object.
+/// `click` is the release's click point, or `None` when the release was not
+/// a click.
 fn route_click_action_before_type_select<T>(
-    action: SelectAction,
+    click: Option<(f32, f32)>,
     context_orders: bool,
     resolve_context_order: impl FnOnce(f32, f32) -> Option<T>,
 ) -> ClickActionRoute<T> {
     if !context_orders {
         return ClickActionRoute::Selection;
     }
-    let SelectAction::Click(sx, sy) = action else {
+    let Some((sx, sy)) = click else {
         return ClickActionRoute::Selection;
     };
     resolve_context_order(sx, sy)
@@ -290,11 +303,14 @@ fn route_click_action_before_type_select<T>(
 
 /// VERA-only input mapping. Explicit attack-move and force-command chords
 /// still accept a left-click target; an ordinary left click only selects.
-fn left_click_can_issue_orders(state: &AppState) -> bool {
-    !state.persistence.options_profile.right_click_orders
-        || state.match_state.input.queued_order_mode == OrderMode::AttackMove
-        || is_ctrl_held(state)
-        || is_alt_held(state)
+fn left_click_can_issue_orders(
+    input: &MatchInputState,
+    options_profile: &RetailOptionsProfile,
+) -> bool {
+    !options_profile.right_click_orders
+        || input.queued_order_mode == OrderMode::AttackMove
+        || is_ctrl_held(input)
+        || is_alt_held(input)
 }
 
 /// Tactical-viewport mouse body (routed here when the full-tactical ClickRegion
@@ -303,7 +319,7 @@ fn left_click_can_issue_orders(state: &AppState) -> bool {
 /// the minimap-drag-end and minimap-begin checks moved to `minimap_mouse`. The
 /// stock tactical path has no middle-button case, so the Rust dispatcher ignores it.
 pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_state: ElementState) {
-    if crate::app::input::campaign_input::is_locked(state) {
+    if crate::app::input::campaign_input::is_locked(&state.match_state) {
         return;
     }
     match button {
@@ -317,8 +333,14 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
                 // 1 (0x0063A736), so LeftDown never arms a band. RESIDUAL:
                 // natively it skips the capture too; here the capture is kept
                 // so the release still reaches `connect_at_cursor`.
-                let press_on_hover_node =
-                    crate::app::input::planning_mode::hover_node(state).is_some();
+                let press_on_hover_node = crate::app::input::planning_mode::hover_node(
+                    &state.platform,
+                    &state.renderer,
+                    &state.frontend,
+                    &state.match_state,
+                    &state.persistence,
+                )
+                .is_some();
                 // gamemd takes the mouse capture on the press edge whether or
                 // not the band drag arms: the modal gates live inside the
                 // drag-arm helper 0x004AC310, not around the capture. The
@@ -357,7 +379,7 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
                     // the release takes the band path over the last band's
                     // rectangle and places no beacon when that stale rectangle
                     // catches an object.
-                    || crate::app::input::beacon::mode_active(state)
+                    || crate::app::input::beacon::mode_active(&state.match_state.match_presentation)
                     // VERA ferry: the armed click names the drop spot.
                     || state.match_state.input.ferry.armed()
                 {
@@ -400,7 +422,13 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
         MouseButton::Right => {
             if btn_state.is_pressed() {
                 // PlanMgr's right press 0x0063AAC0 runs first (0x006932D0).
-                crate::app::input::planning_mode::right_press(state);
+                crate::app::input::planning_mode::right_press(
+                    &state.platform,
+                    &state.renderer,
+                    &state.frontend,
+                    &mut state.match_state,
+                    &state.persistence,
+                );
                 // Otherwise the native right press has no game effect: it
                 // records the pan anchor and takes the capture, and only does
                 // that when no other button already holds it. Everything the
@@ -414,7 +442,10 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
             } else {
                 // 0x0069338A: PlanMgr's release 0x0063AB00 precedes the
                 // capture test.
-                crate::app::input::planning_mode::right_release(state);
+                crate::app::input::planning_mode::right_release(
+                    &state.frontend,
+                    &mut state.match_state,
+                );
                 if let Some(is_click) = state.match_state.input.tactical_mouse.end_right_press() {
                     // Dispatch a click only when the drag threshold was never
                     // crossed. A right drag that panned the map ends silently;
@@ -441,12 +472,13 @@ fn begin_formation_line(state: &mut AppState) -> bool {
     if !state.match_state.input.formation_line.key_held() {
         return false;
     }
-    let selected = crate::app::input::context_order::formation_unit_count(state);
+    let selected =
+        crate::app::input::context_order::formation_unit_count(&state.frontend, &state.match_state);
     if selected < 2 {
         return false;
     }
     let world = crate::app::match_runtime::sim_tick::screen_point_to_world(
-        state,
+        &state.match_state.input,
         state.match_state.input.cursor_x,
         state.match_state.input.cursor_y,
     );
@@ -492,7 +524,7 @@ fn left_up_branches(state: &mut AppState, click: LeftUp) {
     if let Some(type_id) = state.armed_building_type().map(str::to_owned) {
         let cell = match click {
             LeftUp::Tactical => crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-                state,
+                &state.match_state,
                 state.match_state.input.cursor_x,
                 state.match_state.input.cursor_y,
             ),
@@ -536,7 +568,8 @@ fn left_up_branches(state: &mut AppState, click: LeftUp) {
         && let Some(armed) = state.armed_super_weapon_type().map(str::to_owned)
     {
         crate::app::input::commands::launch_super_weapon_at_cell(
-            state,
+            &state.frontend,
+            &mut state.match_state,
             &armed,
             action,
             target.cell,
@@ -596,9 +629,11 @@ fn tactical_left_up(state: &mut AppState) {
     // Past PlanMgr's release (0x00693225), DetermineAction answers 0x3C in
     // beacon mode with nothing selected (0x006929AF); the release places
     // the beacon (0x004AC033).
-    if selection_empty && crate::app::input::beacon::mode_active(state) {
+    if selection_empty
+        && crate::app::input::beacon::mode_active(&state.match_state.match_presentation)
+    {
         let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-            state,
+            &state.match_state,
             state.match_state.input.cursor_x,
             state.match_state.input.cursor_y,
         );
@@ -612,7 +647,13 @@ fn tactical_left_up(state: &mut AppState) {
         clamp_tactical_drag_endpoint(
             state.match_state.input.cursor_x,
             state.match_state.input.cursor_y,
-            crate::app::input::camera::tactical_viewport_px(state),
+            crate::app::input::camera::tactical_viewport_px(
+                &state.platform,
+                &state.renderer,
+                &state.frontend.screen,
+                &state.match_state.match_presentation,
+                &state.persistence,
+            ),
         )
     } else {
         (
@@ -620,33 +661,61 @@ fn tactical_left_up(state: &mut AppState) {
             state.match_state.input.cursor_y,
         )
     };
-    let mut action: SelectAction = state
+    // The gesture the drag owner reported, and the click the release
+    // carries. One value owns both facts: `BandBox_LeftUp` (0x004AB9B0)
+    // falls through to the click path when the band box caught no drawn
+    // object, but the gesture was a drag.
+    let shift = is_shift_held(&state.match_state.input);
+    let type_select_held = state.match_state.input.type_select.held();
+    let mut release = match state
         .match_state
         .input
         .selection_state
-        .end_drag(release_point.0, release_point.1);
-    let band_release = matches!(action, SelectAction::BoxSelect(..));
-    if band_release {
+        .end_drag(release_point.0, release_point.1)
+    {
+        SelectAction::BoxSelect(min_x, min_y, max_x, max_y) => TacticalRelease::BandBox {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        },
+        SelectAction::Click(x, y) => chain_click_release(state, x, y, type_select_held, shift),
+        // BandBox_LeftUp 0x004AB9B0 does not early-return when nothing
+        // was armed: with the band flag clear it falls straight through
+        // to the action dispatch. So a release whose press never armed
+        // a drag -- because the shared capture byte was already held, or
+        // because a cursor mode swallowed the press -- is still an
+        // ordinary click at its own release point, not a no-op.
+        SelectAction::None => chain_click_release(
+            state,
+            release_point.0,
+            release_point.1,
+            type_select_held,
+            shift,
+        ),
+    };
+    if release.is_drag() {
+        // A band box is a drag, not a click. It never joins the
+        // double-click chain, and it discards the pair a previous click
+        // opened, so the next plain click starts a new chain.
+        state
+            .match_state
+            .input
+            .note_tactical_selection_release(release);
         // BandBox_LeftUp4ABCF0 -> StartTimer70D150 precedes the
         // empty-catch bail and click fallthrough. The old
         // selection therefore flashes even when the box is empty.
         // Evidence: tools/procedural_drawing_oracle/action_lines.
-        apply_selection_action_line_policy(state, ORDINARY_SELECTION_ACTION_LINE_POLICY);
+        apply_selection_action_line_policy(
+            &mut state.match_state,
+            ORDINARY_SELECTION_ACTION_LINE_POLICY,
+        );
     }
-    // BandBox_LeftUp 0x004AB9B0 does not early-return when nothing
-    // was armed: with the band flag clear it falls straight through
-    // to the action dispatch. So a release whose press never armed
-    // a drag -- because the shared capture byte was already held, or
-    // because a cursor mode swallowed the press -- is still an
-    // ordinary click at its own release point, not a no-op.
-    if matches!(action, SelectAction::None) {
-        action = SelectAction::Click(release_point.0, release_point.1);
-    }
-    let shift = is_shift_held(state);
     // A band box that caught no drawn object leaves the selection
     // exactly as it was, and the release is handled as an ordinary
     // click at the release point — the native release only clears
-    // when something was inside the rectangle.
+    // when something was inside the rectangle. The gesture stays a
+    // drag: the double-click chain never sees it as a click.
     //
     // The whole empty/clear/fall-through block sits inside the
     // native "shift is not held" arm, and the fall-through flag is
@@ -654,7 +723,12 @@ fn tactical_left_up(state: &mut AppState) {
     // So a shift drag that catches nothing does nothing at all: it
     // must not walk the army to the release point.
     let mut band_preflight_order = None;
-    if let SelectAction::BoxSelect(min_x, min_y, max_x, max_y) = action
+    if let TacticalRelease::BandBox {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    } = release
         && !shift
     {
         let order =
@@ -664,16 +738,20 @@ fn tactical_left_up(state: &mut AppState) {
         if band_caught_drawn_object(state, &order, min_x, min_y, max_x, max_y) {
             band_preflight_order = Some(order);
         } else {
-            action = SelectAction::Click(release_point.0, release_point.1);
+            release = empty_band_drag_release(release_point);
         }
     }
     // A click over a beacon with nothing selected answers 0x3D
     // (0x006927C5); the release selects the beacon (0x004ABE88).
-    if let SelectAction::Click(sx, sy) = action
+    if let Some((sx, sy)) = release.click_point()
         && selection_empty
     {
-        let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(state, sx, sy);
-        if crate::app::input::beacon::beacon_at_cell(state, cell) {
+        let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
+            &state.match_state,
+            sx,
+            sy,
+        );
+        if crate::app::input::beacon::beacon_at_cell(&state.match_state, cell) {
             crate::app::input::beacon::select_at_cell(state, cell);
             return;
         }
@@ -681,14 +759,13 @@ fn tactical_left_up(state: &mut AppState) {
     // TypeSelect modifies only actions that already resolved as
     // selection/toggle. Ground move, attack, and every other
     // context action keep their ordinary priority while T is held.
-    let type_select_held = state.match_state.input.type_select.held();
-    // A resolved context dispatch consumes the click even when its receiver
-    // admits no command. A release that answered Select or 0 takes the pick
-    // without Shift's toggle.
+    // `type_select_held` was read with the release, above.
     let pick_toggles = match route_click_action_before_type_select(
-        action,
-        left_click_can_issue_orders(state),
+        release.click_point(),
+        left_click_can_issue_orders(&state.match_state.input, &state.persistence.options_profile),
         |sx, sy| {
+            // A resolved context dispatch consumes the click
+            // even when its receiver admits no command.
             Some(try_queue_context_order(
                 state,
                 ContextOrderTarget::ScreenPoint(sx, sy),
@@ -707,25 +784,21 @@ fn tactical_left_up(state: &mut AppState) {
     // an armed attack-move keeps the click it already has and ends the chain,
     // so it never pairs with the next plain click. The chain records every
     // ordinary selection click, so the next one can pair with it.
-    if let SelectAction::Click(sx, sy) = action {
-        let ordinary = !type_select_held
-            && !shift
-            && !is_ctrl_held(state)
-            && !is_alt_held(state)
-            && state.match_state.input.queued_order_mode == OrderMode::Move;
-        let window_point = state
-            .tactical_zoom()
-            .map_or((sx, sy), |zoom| zoom.source_to_window(sx, sy));
-        let admitted = ordinary && state.persistence.options_profile.right_click_orders;
-        let now = state.frontend.shell_controller.now();
-        let double_click = state.match_state.input.note_tactical_selection_click(
-            admitted,
-            now,
-            (window_point.0.round() as i32, window_point.1.round() as i32),
-        );
+    //
+    // A band box is a drag, not a click. The empty-catch fall-through above
+    // keeps the drag in the release, so it never joins the chain and never
+    // pairs with the next plain click.
+    if let TacticalRelease::Click { x: sx, y: sy, .. } = release {
+        let double_click = state
+            .match_state
+            .input
+            .note_tactical_selection_release(release);
         if double_click && let Some(mutation) = double_click_type_select(state, sx, sy) {
             apply_selection_mutation(state, mutation, ORDINARY_SELECTION_VOICE_POLICY);
-            apply_selection_action_line_policy(state, TYPE_SELECT_TAP_ACTION_LINE_POLICY);
+            apply_selection_action_line_policy(
+                &mut state.match_state,
+                TYPE_SELECT_TAP_ACTION_LINE_POLICY,
+            );
             return;
         }
     }
@@ -756,8 +829,9 @@ fn tactical_left_up(state: &mut AppState) {
         } else {
             screen_order.as_slice()
         };
-        match action {
-            SelectAction::Click(sx, sy) => {
+        match release {
+            TacticalRelease::Click { x: sx, y: sy, .. }
+            | TacticalRelease::EmptyBandDrag { x: sx, y: sy } => {
                 // Native TacticalPick6DA380 reads the Display
                 // registrations in draw order after the projected click
                 // gate. The ScreenSelection list belongs to band/type
@@ -781,7 +855,7 @@ fn tactical_left_up(state: &mut AppState) {
                         crate::app::input::entity_pick::presented(state, sim),
                         &click_order,
                         fog_ref,
-                        preferred_local_owner_name(state).as_deref(),
+                        preferred_local_owner_name(&state.match_state).as_deref(),
                         world_x,
                         world_y,
                         Some(sim.interner()),
@@ -794,7 +868,7 @@ fn tactical_left_up(state: &mut AppState) {
                             &current_selection,
                             clicked_id,
                             pick_toggles,
-                            preferred_local_owner_name(state).as_deref(),
+                            preferred_local_owner_name(&state.match_state).as_deref(),
                             state.rules(),
                             Some(sim.interner()),
                             sim.playfield_bounds().is_some(),
@@ -805,7 +879,7 @@ fn tactical_left_up(state: &mut AppState) {
                             &click_order,
                             &current_selection,
                             fog_ref,
-                            preferred_local_owner_name(state).as_deref(),
+                            preferred_local_owner_name(&state.match_state).as_deref(),
                             world_x,
                             world_y,
                             pick_toggles,
@@ -822,7 +896,7 @@ fn tactical_left_up(state: &mut AppState) {
                         &click_order,
                         &current_selection,
                         fog_ref,
-                        preferred_local_owner_name(state).as_deref(),
+                        preferred_local_owner_name(&state.match_state).as_deref(),
                         world_x,
                         world_y,
                         pick_toggles,
@@ -833,7 +907,12 @@ fn tactical_left_up(state: &mut AppState) {
                     );
                 }
             }
-            SelectAction::BoxSelect(min_x, min_y, max_x, max_y) => {
+            TacticalRelease::BandBox {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            } => {
                 let fog_ref = if state.match_state.sandbox_full_visibility {
                     None
                 } else {
@@ -853,7 +932,7 @@ fn tactical_left_up(state: &mut AppState) {
                         scope_order,
                         &current_selection,
                         fog_ref.map(|(fog, _)| fog),
-                        preferred_local_owner_name(state).as_deref(),
+                        preferred_local_owner_name(&state.match_state).as_deref(),
                         min_x,
                         min_y,
                         max_x,
@@ -874,7 +953,7 @@ fn tactical_left_up(state: &mut AppState) {
                         &screen_order,
                         &current_selection,
                         fog_ref,
-                        preferred_local_owner_name(state).as_deref(),
+                        preferred_local_owner_name(&state.match_state).as_deref(),
                         min_x,
                         min_y,
                         max_x,
@@ -887,7 +966,6 @@ fn tactical_left_up(state: &mut AppState) {
                     );
                 }
             }
-            SelectAction::None => {}
         }
     }
     if let Some(mutation) = queued_selection {
@@ -905,9 +983,57 @@ fn tactical_left_up(state: &mut AppState) {
         }
         // Click-select4ABE83 starts separately. A band release
         // already started before its empty-catch decision above.
-        if !band_release {
-            apply_selection_action_line_policy(state, ORDINARY_SELECTION_ACTION_LINE_POLICY);
+        if !release.is_drag() {
+            apply_selection_action_line_policy(
+                &mut state.match_state,
+                ORDINARY_SELECTION_ACTION_LINE_POLICY,
+            );
         }
+    }
+}
+
+/// The release of a band box that caught no drawn object.
+///
+/// `BandBox_LeftUp` (0x004AB9B0) falls through to the click path at the
+/// release point when the box caught nothing, but the gesture was a drag:
+/// the release keeps the drag, so the double-click chain never sees it as
+/// a click.
+fn empty_band_drag_release(release_point: (f32, f32)) -> TacticalRelease {
+    TacticalRelease::EmptyBandDrag {
+        x: release_point.0,
+        y: release_point.1,
+    }
+}
+
+/// The release of a plain click, with what the double-click chain needs to
+/// pair it.
+///
+/// The chain admits an ordinary selection click only: a held T, a modifier
+/// chord or an armed attack-move claims the click, and the `RightClickOrders`
+/// option carries the shortcut. `point` is in physical window pixels, the
+/// space the host's double-click rectangle is measured in.
+fn chain_click_release(
+    state: &AppState,
+    x: f32,
+    y: f32,
+    type_select_held: bool,
+    shift: bool,
+) -> TacticalRelease {
+    let ordinary = !type_select_held
+        && !shift
+        && !is_ctrl_held(&state.match_state.input)
+        && !is_alt_held(&state.match_state.input)
+        && state.match_state.input.queued_order_mode == OrderMode::Move;
+    let admitted = ordinary && state.persistence.options_profile.right_click_orders;
+    let window_point = state
+        .tactical_zoom()
+        .map_or((x, y), |zoom| zoom.source_to_window(x, y));
+    TacticalRelease::Click {
+        x,
+        y,
+        admitted,
+        now: state.frontend.shell_controller.now(),
+        point: (window_point.0.round() as i32, window_point.1.round() as i32),
     }
 }
 
@@ -939,7 +1065,7 @@ fn double_click_type_select(state: &AppState, sx: f32, sy: f32) -> Option<Select
         &click_order,
         &screen_order,
         fog,
-        preferred_local_owner_name(state).as_deref(),
+        preferred_local_owner_name(&state.match_state).as_deref(),
         world_x,
         world_y,
         state.rules(),
@@ -962,7 +1088,7 @@ fn cancel_armed_pointer_mode(state: &mut AppState) -> bool {
         return true;
     }
     // RightUp4AAE47: beacon mode is the last rung before Unselect_All.
-    if crate::app::input::beacon::mode_active(state) {
+    if crate::app::input::beacon::mode_active(&state.match_state.match_presentation) {
         crate::app::input::beacon::set_place_beacon_mode(
             state,
             crate::app::input::beacon::BeaconModeRequest::Off,
@@ -1037,7 +1163,7 @@ fn band_caught_drawn_object(
 /// VERA's alternative scheme uses right for orders and ordinary left for the
 /// camera. Explicit left-button targeting still uses the context action.
 pub(crate) fn minimap_mouse(state: &mut AppState, button: MouseButton, btn_state: ElementState) {
-    if crate::app::input::campaign_input::is_locked(state) {
+    if crate::app::input::campaign_input::is_locked(&state.match_state) {
         return;
     }
     let right_click_orders = state.persistence.options_profile.right_click_orders;
@@ -1045,7 +1171,7 @@ pub(crate) fn minimap_mouse(state: &mut AppState, button: MouseButton, btn_state
         (MouseButton::Left, true)
             if right_click_orders && state.match_state.input.minimap_press_active() => {}
         (MouseButton::Left, true)
-            if left_click_can_issue_orders(state)
+            if left_click_can_issue_orders(&state.match_state.input, &state.persistence.options_profile)
                 || state.match_state.input.targeting_mode.is_some()
                 // VERA minimap beacons: the beacon click stays on the left
                 // button, as on the battlefield, in both schemes. RESIDUAL:
@@ -1118,7 +1244,9 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
         crate::app::input::chrome_input::refresh_pointer(state);
     }
     // VERA: a part grabbed in the layout edit mode follows the cursor.
-    if crate::app::input::layout_edit::active(state) && !state.match_state.paused() {
+    if crate::app::input::layout_edit::active(&state.match_state.match_presentation)
+        && !state.match_state.paused()
+    {
         crate::app::input::layout_edit::cursor_moved(state);
         return;
     }
@@ -1145,20 +1273,26 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
         return;
     }
     // Clamp drag position to the tactical viewport (exclude sidebar area).
-    if crate::app::input::campaign_input::is_locked(state) {
+    if crate::app::input::campaign_input::is_locked(&state.match_state) {
         return;
     }
     let clamped_endpoint = clamp_tactical_drag_endpoint(
         state.match_state.input.cursor_x,
         state.match_state.input.cursor_y,
-        crate::app::input::camera::tactical_viewport_px(state),
+        crate::app::input::camera::tactical_viewport_px(
+            &state.platform,
+            &state.renderer,
+            &state.frontend.screen,
+            &state.match_state.match_presentation,
+            &state.persistence,
+        ),
     );
 
     // VERA formation line: the drag adds to the line, clamped to the
     // battlefield like the band box's corner.
     if state.match_state.input.formation_line.drawing() {
         let world = crate::app::match_runtime::sim_tick::screen_point_to_world(
-            state,
+            &state.match_state.input,
             clamped_endpoint.0,
             clamped_endpoint.1,
         );
@@ -1183,6 +1317,8 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
 #[cfg(all(test, tests_app_input_d_z))]
 mod drag_tests {
     use super::clamp_tactical_drag_endpoint;
+    use super::empty_band_drag_release;
+    use crate::app::input::state::{MatchInputState, TacticalRelease};
     use crate::sim::selection::{SelectAction, SelectionState};
 
     #[test]
@@ -1212,6 +1348,49 @@ mod drag_tests {
             panic!("active drag must end as a box selection");
         };
         assert_eq!((min_x, min_y, max_x, max_y), (100.0, 100.0, 631.0, 567.0));
+    }
+
+    /// A band box over open ground is a drag, not a click: it never joins
+    /// the double-click chain, so the click after it selects the one object
+    /// under the cursor instead of every on-screen object of that type.
+    #[test]
+    fn an_empty_band_box_drag_does_not_seed_the_click_chain() {
+        let mut input = MatchInputState::new(Default::default());
+        let start: vera20k_gui::UiMs = 1_000;
+        // The click lands where the empty box was released: that is the
+        // click the fall-through would have seeded the chain with.
+        let point = (200, 200);
+        let shortly = |millis| start + millis;
+        let click = |now| TacticalRelease::Click {
+            x: point.0 as f32,
+            y: point.1 as f32,
+            admitted: true,
+            now,
+            point,
+        };
+
+        // A drag over open ground arms the band box and releases it empty.
+        let mut selection = SelectionState::new();
+        selection.begin_drag(100.0, 100.0);
+        selection.update_drag(200.0, 200.0);
+        let SelectAction::BoxSelect(..) = selection.end_drag(200.0, 200.0) else {
+            panic!("an armed drag must end as a box selection");
+        };
+        // The empty-catch fall-through keeps the drag in the release, even
+        // though native still handles it as a click at the release point.
+        let release = empty_band_drag_release((200.0, 200.0));
+        assert!(release.is_drag());
+        assert!(
+            release.click_point().is_some(),
+            "native falls through to the click path"
+        );
+        // The drag joins no chain and discards the pair a click opened.
+        assert!(!input.note_tactical_selection_release(release));
+
+        // The click after the drag opens the chain: no type-select.
+        assert!(!input.note_tactical_selection_release(click(shortly(5))));
+        // Two plain clicks still pair.
+        assert!(input.note_tactical_selection_release(click(shortly(10))));
     }
 }
 
@@ -1370,25 +1549,21 @@ mod context_click_route_tests {
         // This boundary previously skipped the resolver for every raw Shift
         // click, including Ctrl+Shift attack-move and Shift ground Move.
         let mut resolved = 0;
-        let route =
-            route_click_action_before_type_select(SelectAction::Click(12.0, 34.0), true, |x, y| {
-                resolved += 1;
-                assert_eq!((x, y), (12.0, 34.0));
-                Some("admitted context action")
-            });
+        let route = route_click_action_before_type_select(Some((12.0, 34.0)), true, |x, y| {
+            resolved += 1;
+            assert_eq!((x, y), (12.0, 34.0));
+            Some("admitted context action")
+        });
         assert_eq!(resolved, 1);
         assert_eq!(
             route,
             ClickActionRoute::ContextOrder("admitted context action")
         );
-        let selection = route_click_action_before_type_select::<()>(
-            SelectAction::Click(12.0, 34.0),
-            true,
-            |_, _| None,
-        );
+        let selection =
+            route_click_action_before_type_select::<()>(Some((12.0, 34.0)), true, |_, _| None);
         assert_eq!(selection, ClickActionRoute::Selection);
         assert_eq!(
-            route_click_action_before_type_select::<()>(SelectAction::None, true, |_, _| panic!(
+            route_click_action_before_type_select::<()>(None, true, |_, _| panic!(
                 "a box/empty selection action is not a context click"
             )),
             ClickActionRoute::Selection
@@ -1398,11 +1573,9 @@ mod context_click_route_tests {
     #[test]
     fn right_click_orders_leave_an_ordinary_left_click_to_selection() {
         assert_eq!(
-            route_click_action_before_type_select::<()>(
-                SelectAction::Click(12.0, 34.0),
-                false,
-                |_, _| panic!("with Right-Click Orders a plain left click only selects"),
-            ),
+            route_click_action_before_type_select::<()>(Some((12.0, 34.0)), false, |_, _| panic!(
+                "with Right-Click Orders a plain left click only selects"
+            ),),
             ClickActionRoute::Selection
         );
     }

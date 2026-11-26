@@ -70,6 +70,10 @@ pub(crate) struct ProbeReport {
     /// (`SKIRMISH_MAX_SLOT_COUNT`); every other launch seats at most thirty.
     /// An older build's report lacks the field, and that build seats thirty.
     pub max_offline_houses: u8,
+    /// This build reads players who share an explicit `[SpawnLocations]`
+    /// start as one House (docs/spawn.md, "Shared starts"). An older build's
+    /// report lacks the field, and that build refuses a shared start.
+    pub shared_starts: bool,
 }
 
 /// One `[Battles]` campaign of the game data, as the campaign startup reads it.
@@ -114,7 +118,6 @@ pub(crate) struct BuildIdentity {
     /// `network_build` covers.
     pub phobos: bool,
     pub npatch: bool,
-    pub verax: bool,
     /// Informational: the build's platform.
     pub target: &'static str,
     /// Informational: the commit this build was made from, as its builder
@@ -217,7 +220,6 @@ pub(crate) fn build_identity() -> BuildIdentity {
         network_build: env!("VERA20K_NETWORK_BUILD").to_owned(),
         phobos: crate::rules::PHOBOS_ENABLED,
         npatch: crate::rules::NPATCH_ENABLED,
-        verax: crate::rules::VERAX_ENABLED,
         target: if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             "wasm32"
         } else {
@@ -395,6 +397,7 @@ pub(crate) fn probe(
         campaigns,
         generate_map: true,
         max_offline_houses: crate::skirmish_launch::SKIRMISH_MAX_SLOT_COUNT as u8,
+        shared_starts: true,
     })
 }
 
@@ -852,6 +855,7 @@ mod tests {
             }],
             generate_map: true,
             max_offline_houses: 120,
+            shared_starts: true,
         };
         let value = serde_json::to_value(&report).unwrap();
         let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
@@ -870,6 +874,7 @@ mod tests {
                 "max_start_waypoints",
                 "rules_digest",
                 "rules_parts",
+                "shared_starts",
                 "version"
             ]
         );
@@ -897,6 +902,7 @@ mod tests {
         );
         assert!(value["version"].is_string());
         assert_eq!(value["generate_map"], true);
+        assert_eq!(value["shared_starts"], true);
         let none = ProbeReport {
             map: None,
             max_start_waypoints: None,
@@ -933,8 +939,7 @@ mod tests {
                 "npatch",
                 "package_version",
                 "phobos",
-                "target",
-                "verax"
+                "target"
             ]
         );
     }

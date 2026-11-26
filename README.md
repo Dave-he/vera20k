@@ -16,8 +16,8 @@
 # VERA20K
 
 VERA20K is a new engine for Red Alert 2: Yuri's Revenge. It plays like the original, with the same
-units, maps and look, and runs on Windows, macOS and Linux. It's built for bigger battles, with up
-to 30 players and 20,000 units on one map.
+units, maps and look, and runs on Windows, macOS and Linux. It supports battles with up to
+20,000 units on one map. Offline Skirmish has up to 120 player slots. LAN and online matches have up to 30.
 
 VERA20K is made by gamers, for gamers, and gamers have the final say in where it goes.
 
@@ -34,7 +34,7 @@ Stuck? See the [help page](https://vera20k.org/help).
 ## Project goals
 
 1. Keep the gameplay, visuals and atmosphere of the original Red Alert 2: Yuri's Revenge.
-2. Support bigger battles: up to **30 players** and **20,000 units** on 500×500 maps.
+2. Support bigger battles on 500×500 maps with up to **20,000 units**, **120 player slots** in offline Skirmish and **30** on LAN or online.
 3. Incorporate known RTS features and some never seen before.
 4. Integrated multiplayer client
 
@@ -82,6 +82,11 @@ cp config.toml.example config.toml
 cargo run --release --bin vera20k
 ```
 
+The game reads the original Yuri's Revenge archives from a copy you own. The
+[local game-files guide](tools/game_files.md) finds that copy, checks it with
+the engine's own installer check, keeps only the files the engine reads and
+points `config.toml` at it.
+
 ## How we work
 
 Most of the code is written by AI coding agents. They use Ghidra to study the original
@@ -95,8 +100,9 @@ sound, graphics and controls or turn on VERA features. The game saves your prefe
 `VERA.INI`, with VERA-specific options under `[VERA]`.
 
 Lobby settings, mods and maps can change the rules for a match. Mods and maps can enable supported
-[Ares](docs/ares.md) and [Phobos](docs/phobos.md) features through their INI files. A mod can also
-enable Ares by including `ares.mix`. Some Phobos features still require a build with `--features phobos`.
+[Ares](docs/ares.md), [Phobos](docs/phobos.md) and [VeraX](docs/verax.md) features through their INI
+files. A mod can also enable Ares by including `ares.mix`. Some Phobos features still require a
+build with `--features phobos`.
 
 To create a mod, start with the [modding guide](docs/modding.md).
 
@@ -119,7 +125,8 @@ many others.
 
 Copyright © 2026 Halvor Nikolai Rusten and VERA20K contributors.
 Licensed under the [GPLv3](LICENSE-GPL) with [additional terms](LEGAL.md#additional-terms).
-This repository contains no game files. Command &
+VERA20K includes the snow ice and shoreline artwork from Tiberian Sun: Firestorm with permission.
+Electronic Arts owns that artwork. Players supply their own Yuri's Revenge game files. Command &
 Conquer and Red Alert are trademarks of Electronic Arts Inc., and the screenshots and the app
 icon, Red Alert 2's red star, show game art owned by Electronic Arts. VERA20K is not affiliated
 with or endorsed by Electronic Arts.

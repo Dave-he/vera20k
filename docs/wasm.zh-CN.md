@@ -14,9 +14,9 @@ cargo install wasm-bindgen-cli --version 0.2.127 --locked
 python3 tools/wasm/build.py
 ```
 
-构建工具使用 `--target wasm32-unknown-unknown --no-default-features --features wasm` 将客户端库构建为 `cdylib`，再将绑定代码和不含游戏资源的宿主页面打包到 `target/wasm-dist/`。默认使用玩家下载的 `wasm` profile：按体积优化、fat LTO、单个 codegen unit、不含符号名，构建耗时是 `fast` 的数倍（2026-11-09 实测：单人版 Wasm 为 16.5 MB，brotli 压缩后 4.6 MB；`fast` 为 45.6 MB 和 10.3 MB）。修改代码时可加 `--profile fast`，也可加 `--profile release`。工具会检查绑定 CLI 与 lockfile 的版本是否一致，并为引擎设置 8 MiB 的 Wasm 栈。它还会先为主机构建 `src/bin/snapshot-layout.rs`：浏览器版引擎把存档布局 ID（`VERA20K_SNAPSHOT_LAYOUT`）编译进去，而不是在运行时追踪存档类型。桌面版的产物类型、默认 feature 和构建命令保持不变。
+构建工具使用 `--target wasm32-unknown-unknown --no-default-features --features wasm` 将客户端库构建为 `cdylib`，再将绑定代码、宿主页面、冰面地形和遭遇战地图打包到 `target/wasm-dist/`。默认使用玩家下载的 `wasm` profile：按体积优化、fat LTO、单个 codegen unit、不含符号名，构建耗时是 `fast` 的数倍（2026-11-09 实测：单人版 Wasm 为 16.5 MB，brotli 压缩后 4.6 MB；`fast` 为 45.6 MB 和 10.3 MB）。修改代码时可加 `--profile fast`，也可加 `--profile release`。工具会检查绑定 CLI 与 lockfile 的版本是否一致，并为引擎设置 8 MiB 的 Wasm 栈。它还会先为主机构建 `src/bin/snapshot-layout.rs`：浏览器版引擎把存档布局 ID（`VERA20K_SNAPSHOT_LAYOUT`）编译进去，而不是在运行时追踪存档类型。桌面版的产物类型、默认 feature 和构建命令保持不变。
 
-浏览器版引擎不内嵌任何界面字体。这些字体（Noto Sans、Noto Sans CJK 及 19 种文字的字体，约 30 MB）和 Unifont 的 CJK 字形表连同许可证复制到 `pkg/fonts/`。引擎加载后立即开始获取用于补画 GAME.FNT 缺字的 Noto Sans 和字形表，两者都到达后 `fonts_ready()` 才 resolve：调用 `start_game` 或 `start_spawn` 前需先 await 它，否则这两个函数会报错。其余字体在文字首次需要只有该字体才有的字符时（例如聊天里的泰文名字）才获取。托管该包的站点也必须提供这个目录。每个 URL 带有文件版本，浏览器在引擎更新后仍可沿用已缓存的字体。浏览器版不设置窗口图标。
+浏览器版引擎不内嵌任何界面字体。这些字体（Noto Sans、Noto Sans CJK 及 19 种文字的字体，约 30 MB）和 Unifont 的 CJK 字形表连同许可证复制到 `pkg/fonts/`。引擎加载后立即开始获取用于补画 GAME.FNT 缺字的 Noto Sans 和字形表，两者都到达后 `fonts_ready()` 才 resolve：调用 `start_game` 或 `start_spawn` 前需先 await 它，否则这两个函数会报错。其余字体在文字首次需要只有该字体才有的字符时（例如聊天里的泰文名字）才获取。托管该包的站点也必须提供这个目录。每个 URL 带有文件版本，浏览器在引擎更新后仍可沿用已缓存的字体。托管方还需在绑定代码旁提供 `pkg/Terrain/vera_ice.mix` 和 `pkg/Terrain/vera_ice_tiles.ini`。引擎会将它们读入虚拟目录 `/Terrain/`。探测带有 `VeraIce=yes` 的地图前也要等待 `fonts_ready()`。缺少这些文件时，其他地图仍可启动。浏览器版不设置窗口图标。
 
 可选联机版的构建命令：
 
@@ -43,7 +43,7 @@ python3 -m tools.cargo_run -- rustc -p vera20k --lib \
 python3 -m http.server 8000 --bind 127.0.0.1 --directory target/wasm-dist
 ```
 
-在支持 WebGPU 或 WebGL2 的浏览器中打开 `http://localhost:8000`。页面要求安全上下文，即 HTTPS 或 localhost。选择已解压的《尤里的复仇》零售资源目录，然后点击 Start。构建包不包含游戏资源。单机版不会上传资源；联机时可以通过现有地图传输协议分享所选地图，其他零售资源仍留在本地。点击 Start 时会准备音频，以满足浏览器自动播放策略。资源字节保存在内存中，因此较大的游戏安装目录需要较多浏览器内存。
+在支持 WebGPU 或 WebGL2 的浏览器中打开 `http://localhost:8000`。页面要求安全上下文，即 HTTPS 或 localhost。选择已解压的《尤里的复仇》零售资源目录，然后点击 Start。单机版只在本地读取玩家选择的文件。联机时可以通过现有地图传输协议分享所选地图，其他零售资源仍留在本地。点击 Start 时会准备音频，以满足浏览器自动播放策略。资源字节保存在内存中，因此较大的游戏安装目录需要较多浏览器内存。
 
 宿主页面通过当前 origin 的 IndexedDB 恢复设置和存档，并排队保存后续写入。页面会显示存储失败和待写入状态。引擎先完成内存写入，异步存储事务随后才会完成；关闭页面前应等待已保存状态。清除站点数据会删除这些副本。持久化回调只上报 `/saves/` 下的文件，也就是 `restore_user_file` 接受的范围。需要录像的宿主在启动前注册 `set_replay_callback((name, bytes) => ...)`，对局结束或局内读档时会收到关闭的录像段，引擎不保留副本。未注册时录像会被丢弃，自带页面就是如此。导入的零售资源不会持久化，每次访问都会重新读取。在支持 File System Access API 的浏览器（Chrome、Edge）中，启动页会在单独的 `vera20k-wasm-launcher` 数据库中保存所选文件夹的读取句柄，下次访问时可一键继续；其它浏览器需要再次选择文件夹。
 
@@ -59,7 +59,7 @@ python3 tools/wasm/serve.py
 
 共享内存要求跨源隔离，所以页面必须带上 `Cross-Origin-Opener-Policy: same-origin` 和 `Cross-Origin-Embedder-Policy: require-corp` 响应头。`serve.py` 会发送这两个头；普通的 `http.server` 不会，此时宿主页面会提示缺少响应头。其他宿主同样要发送它们，并在 `init()` 之后等待 `initThreadPool(workers)` 完成；不调用时，这个包会在主线程上串行执行模拟工作。
 
-渲染、音频、输入和网络会话留在主线程，主线程从不等待其他线程，因为在主线程等待会 trap。页面还可以让 tick 在绘制旁边的模拟 Worker 上运行，和桌面版的模拟线程一样（[浏览器](sim-thread.md#the-browser)）。它默认关闭：在 `start_game` 或 `start_spawn` 之前调用 `set_simulation_thread("1")`（自带宿主页面用 `?simulation-thread=1`）。之后 tick 的开销超过发布一帧时，这一帧交给 Worker；`"always"` 把 Worker 能接的每一帧都交给它，`"0"` 保持关闭。tick 运行期间，页面绘制最近发布的帧，并把窗口事件留到 tick 回来后再处理。仍在主线程 tick 的帧（关闭 Worker 时是全部帧；否则是后面还有一轮的追帧、回放、网络恢复）在线程池工作期间自旋等待，不运行引擎代码。结果不依赖线程池大小，也不依赖 tick 在哪个线程运行。模拟 Worker 上的 panic 或 trap，或线程池 Worker 在它的 tick 中的 panic，会在下一帧以 `engine-error` 上报；线程池 Worker 在主线程 tick 中的 panic 仍会让主线程一直自旋，页面会卡死。
+渲染、音频、输入和网络会话留在主线程，主线程从不等待其他线程，因为在主线程等待会 trap。页面还可以让 tick 在绘制旁边的模拟 Worker 上运行，和桌面版的模拟线程一样（[浏览器](sim-thread.md#the-browser)）。它默认关闭：在 `start_game` 或 `start_spawn` 之前调用 `set_simulation_thread("1")`（自带宿主页面用 `?simulation-thread=1`）。之后 tick 的开销超过发布一帧时，这一帧交给 Worker；`"always"` 把 Worker 能接的每一帧都交给它，`"0"` 保持关闭。tick 运行期间，页面绘制最近发布的帧，并把窗口事件留到 tick 回来后再处理。仍在主线程 tick 的帧（关闭 Worker 时是全部帧；否则是后面还有一轮的追帧、回放、网络恢复）在线程池工作期间自旋等待，不运行引擎代码。结果不依赖线程池大小，也不依赖 tick 在哪个线程运行。模拟 Worker 上的 panic 或 trap，或线程池 Worker 在它的 tick 中的 panic，会在下一帧以 `engine-error` 上报；线程池 Worker 在主线程 tick 中的 panic 仍会让主线程一直自旋，页面会卡死。完全起不来的模拟 Worker（取不到脚本、Worker 起不来或引擎导入失败）同样会上报，玩家会看到发生了什么：没有 tick 在 Worker 上时，游戏继续在主线程上运行；有 tick 在它上面时，世界随之丢失，游戏就此结束。给玩家看的信息说明发生了什么、该怎么做；Worker 自己的报告（带内部细节）只留在日志里。
 
 ## 兼容边界
 
@@ -111,6 +111,11 @@ python3 -m unittest tools.tests.test_wasm_build
   `error`，`error` 携带错误文本或 `null`。资源加载失败后点击退出也携带原错误。
 - `engine-error`：panic 的尽力通知，不能视为已正常收尾。浏览器终止页面或
   没有经过 panic hook 的 Wasm trap 无法保证回调。
+- `worker-stopped`：浏览器的模拟 Worker 已停止。`message` 是引擎的措辞，页面可以
+  用玩家语言复述。`fatal: false` 时游戏改在主线程上继续运行，速度会变慢，页面
+  会一直保留提示；Worker 不会回来，之后没有 tick 再交给它。`fatal: true` 时
+  世界随 Worker 一起丢失，游戏就此结束：该事件先于随后的 `engine-error` 到达，
+  页面因此能说明原因。
 
 外部 `start_spawn` 启动的对局跳过结算页“继续”和战役下一关，在已有网络
 finish/leave 收尾完成后发送 `match-ended`，随即请求退出引擎，然后通知
@@ -145,5 +150,9 @@ finish/leave 收尾完成后发送 `match-ended`，随即请求退出引擎，�
 游戏、等待 IndexedDB 写入完成后尝试关闭标签页，保存失败时保留警告；网站宿主
 可在保存完成后返回自己的大厅。重新加载后需重新选择游戏资源。引擎退出也
 会暂停 WebAudio。桌面原生启动、结算、退出码和结果文件逻辑保持不变。
+
+`engine-error` 之后引擎已经死了：示例宿主会隐藏冻结的画面、说明发生了什么，
+并提供重新加载以开启新的实例。`worker-stopped` 之后游戏仍在运行：示例宿主会
+一直保留提示，游戏改在主线程上继续 tick。
 
 完整字段和接入示例见 [英文说明](wasm.md#lifecycle-callbacks)。

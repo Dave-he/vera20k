@@ -235,7 +235,7 @@ impl ChronoWarpDelay {
 /// write. Native keeps the bytes on the Techno; only the Teleport's states
 /// write them, and End_Piggyback waits until all are clear
 /// (`0x00719F30`), so they live and die with this Teleport.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChronoWarp {
     /// Teleport `+0x38`.
     state: u8,
@@ -612,12 +612,9 @@ impl crate::sim::world::Simulation {
             || actor.is_warping_in()
         {
             // The refusal's NavCom store (`0x00718213`).
-            self.substrate
-                .entities
-                .get_mut(id)
-                .unwrap()
-                .navigation
-                .store_nav_com(None);
+            let entity = self.substrate.entities.get_mut(id).unwrap();
+            let note = entity.note_names();
+            entity.navigation.store_nav_com(None, note);
             return Ok(false);
         }
         let infantry = actor.category() == EntityCategory::Infantry;
@@ -726,7 +723,7 @@ impl crate::sim::world::Simulation {
             // Original717EC0 startup establishes B0EC38=104.
             let deck = cells.flags(cell) & 0x100 != 0
                 && physical.z
-                    > super::ground_pose::query_ground_height(&cells, requested)?
+                    > super::ground_pose::query_ground_height(&cells, requested)
                         .wrapping_add(3 * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS);
             // 0x00718C7A..0x00718C80: every class but Infantry takes the Unit
             // arm; the latched one returned above.
@@ -904,7 +901,7 @@ impl crate::sim::world::Simulation {
         ) else {
             return Ok(None);
         };
-        let floor = super::ground_pose::query_ground_height(&cells, input)?;
+        let floor = super::ground_pose::query_ground_height(&cells, input);
         Ok(Some(super::walk_head::selected_head(
             input, slot, floor, deck,
         )))
@@ -1112,7 +1109,7 @@ impl crate::sim::world::Simulation {
         let own_cell = ((x / 256) as i16, (y / 256) as i16);
         let mut resolved =
             DriveCoord::from(crate::sim::cell_kernel::cell_center(own_cell.into(), 0));
-        resolved.z = super::ground_pose::query_ground_height(&cells, resolved)?;
+        resolved.z = super::ground_pose::query_ground_height(&cells, resolved);
         Self::object_raw_receiver_at(
             &mut self.substrate,
             &self.path_grid,

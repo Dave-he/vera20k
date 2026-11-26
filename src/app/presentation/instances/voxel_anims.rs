@@ -163,7 +163,7 @@ pub(crate) fn voxel_anim_visitor<'a>(
     let view = DebrisView {
         terrain,
         admission: TacticalAdmission::of_state(state),
-        axis: super::helpers::depth_axis(state),
+        axis: super::helpers::depth_axis(&state.match_state.match_presentation),
     };
     let presentation = &state.match_state.match_presentation;
     Some(move |objects: &mut PlannedObjects, id: u64| {
@@ -236,7 +236,7 @@ fn voxel_anim_draw_instance(
 ) -> Option<()> {
     let parent = order.object_draw(id, SpriteEncoding::Voxel)?;
     let location = piece.world_coord();
-    let (ground_z, deck) = super::foot_depth::floor_probe(view.terrain, location.x, location.y)?;
+    let (ground_z, deck) = super::foot_depth::floor_probe(view.terrain, location.x, location.y);
     let geometry = geometry(location, ground_z, deck);
     let matrix = piece.bounce().drawing_matrix().ok().map(|matrix| {
         crate::render::vxl_raster::hva_to_mat4(&matrix.map(|v| f32::from_bits(v.bits())), 1.)

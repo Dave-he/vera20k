@@ -78,14 +78,14 @@ pub(crate) fn projectile_visitor<'a>(
     let rules = &rt.resources.rules;
     let ares = rules.ares_form();
     let admission = TacticalAdmission::of_state(state);
-    let axis = super::helpers::depth_axis(state);
+    let axis = super::helpers::depth_axis(&state.match_state.match_presentation);
     // Bullet468090's FirersPalette arm (`0x004683A1..0x004683D1`): the
     // retained +114 House's scheme, else the local player's.
     let house_colors = state
         .match_state
         .match_presentation
         .effective_house_color_map();
-    let local_owner = crate::app::input::commands::preferred_local_owner_name(state);
+    let local_owner = crate::app::input::commands::preferred_local_owner_name(&state.match_state);
     let local_scheme = local_owner
         .as_deref()
         .and_then(|owner| house_colors.get(owner).copied())
@@ -338,7 +338,7 @@ pub(crate) fn projectile_draw_instance_for_frame(
     }
     let frame = crate::sim::projectile::projectile_shp_frame(projectile, kind, logic_frame, ares);
     let entry = atlas?.projectile_sprite(type_id, kind, frame, scheme)?;
-    let (ground_z, deck_z) = super::foot_depth::floor_probe(terrain, position.x, position.y)?;
+    let (ground_z, deck_z) = super::foot_depth::floor_probe(terrain, position.x, position.y);
     let geometry = geometry(
         position,
         ground_z,

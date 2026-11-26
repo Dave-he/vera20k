@@ -78,9 +78,11 @@ simulation, session and network command owners.
 - [Random map Extras](random-map-extras.md): share codes, presets and choices that add to a generated map, and `RMGMD.INI [Extras]` for a mod's own.
 - [External launches](spawn.md): `vera20k --probe` and `--generate-map`, which a launcher runs before a `-SPAWN` match, and the browser's `probe()` and `generate_map()`.
 - [Relation colours](relation-colours.md): press Alt+A to draw your side blue, your allies green and your enemies red.
+- [Shared goal field](shared-goal-field.md): the `[VERA] SharedGoalField=` rules key that gives the units of a mass order one reverse search for their common goal.
 - [SHP building turrets](ini-shp-turret-anims.md): the rules keys for a building turret drawn as a 32-frame animation.
 - [Sidebar build-list columns](sidebar-columns.md): the Options list that lays three to five build pictures a row inside the sidebar's own width.
 - [Skirmish cheat codes](skirmish-cheats.md) let you grant credits, reveal the map and spawn vehicles in an offline match.
+- [VERA's own computer player](vera-ai.md): the `[VeraAI]` rules section that gives the computer houses their own tactics, and the trainer that measures them.
 - [Terrain deformation](terrain-deformation.md): the skirmish Game Options box that lets explosions dent the ground and nukes leave craters.
 - [Superweapon Limit](superweapon-limit.md): the skirmish Game Options slider that allows up to 20 of each superweapon, each charging its own shot, and the `SuperWeaponPerBuilding=` key.
 - [Tiberian Sun ice](ts-ice.md): Ice Lake, the bundled ice tiles for snow maps, and Firestorm's ice mechanics.
@@ -88,3 +90,4 @@ simulation, session and network command owners.
 - [Tiberian Sun Ion Cannon](ts-ion-cannon.md): `Type=IonCannon`, the Tiberian Sun superweapon that fires an ion blast at a cell, which a mod or map switches on by listing it.
 - [Tiberian Sun limpets](ts-limpets.md): `LimpetFactor=`, `AV=`, `IsLimpetMine=` and `IsLimpetDrone=`, Firestorm's limpet mines that slow a vehicle and let its attacker see through it.
 - [Tiberian Sun debris sounds](ts-anim-sounds.md): the `BounceSound=` and `ExpireSound=` keys Yuri's Revenge dropped, for bouncing debris and `[VoxelAnims]`.
+- [Tiberian Sun webs](ts-webs.md): Firestorm's `Webby=` warheads, which pin infantry in place, with `IsWebImmune=` and the `Struggle` sequence.

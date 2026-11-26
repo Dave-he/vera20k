@@ -29,7 +29,7 @@ impl Simulation {
         let Some(location) = self.direct_strike_coord(cell) else {
             return false;
         };
-        let Some(bounds) = self.playfield_bounds else {
+        let Some(bounds) = *self.playfield_bounds else {
             return false;
         };
         let edge = crate::map::playfield::playfield_edge_cell(
@@ -208,8 +208,7 @@ impl Simulation {
             y: centre.y,
             z: 0,
         };
-        location.z = query_ground_height(&cells, location)
-            .expect("direct strike ground query requires a supported native slope");
+        location.z = query_ground_height(&cells, location);
         let target = cells.lookup(cell);
         if cells.flags(target) & 0x100 != 0 {
             location.z = deck_surface_z(&cells, target, location.z);

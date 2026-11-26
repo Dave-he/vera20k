@@ -66,7 +66,8 @@ pub(crate) fn status(message: &str) {
 }
 
 /// Install before starting. Receives structured match-ended, engine-exited,
-/// and engine-error objects. Callback exceptions never veto engine shutdown.
+/// engine-error, and worker-stopped objects. Callback exceptions never veto
+/// engine shutdown.
 #[wasm_bindgen]
 pub fn set_lifecycle_callback(callback: js_sys::Function) {
     ON_LIFECYCLE.with(|slot| *slot.borrow_mut() = Some(callback));
@@ -98,6 +99,15 @@ pub(crate) fn match_running() -> bool {
 
 pub(crate) fn match_ended(report: serde_json::Value) {
     emit_lifecycle(LIFECYCLE.with(|slot| slot.borrow_mut().match_ended(report)));
+}
+
+#[cfg(feature = "wasm-threads")]
+fn worker_stopped(message: &str) {
+    if ON_LIFECYCLE.with(|slot| slot.borrow().is_some()) {
+        emit_lifecycle(LIFECYCLE.with(|slot| slot.borrow().worker_stopped(message, false)));
+    } else {
+        status(message);
+    }
 }
 
 pub(crate) fn request_exit(error: Option<&str>) {
@@ -173,23 +183,36 @@ pub fn initialize() {
     console_error_panic_hook::set_once();
     let console = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let error = format!("Runtime error: {info}");
-        // A worker reaches neither the host nor the page: its message waits
-        // for the main thread, which panics with it (`SimHost`).
+        // A panic on a worker reaches neither the host nor the page: the
+        // hook keeps the message, and the main thread raises it (`SimHost`).
         #[cfg(feature = "wasm-threads")]
         if web_sys::window().is_none() {
             sim_worker::note_worker_panic(&info.to_string());
             console(info);
             return;
         }
-        // A panic need not reach ApplicationHandler::exiting. Best effort
-        // notification must not recursively borrow a lifecycle operation.
-        let event = LIFECYCLE.with(|slot| {
-            slot.try_borrow_mut()
-                .ok()
-                .and_then(|mut state| state.fatal(&error))
+        #[cfg(feature = "wasm-threads")]
+        let worker_failure = info
+            .payload()
+            .downcast_ref::<sim_worker::WorkerFailure>()
+            .map(|failure| failure.0);
+        #[cfg(not(feature = "wasm-threads"))]
+        let worker_failure: Option<&str> = None;
+        let error = match worker_failure {
+            Some(message) => message.to_owned(),
+            None => format!("Runtime error: {info}"),
+        };
+        // Set terminal state before either callback can call back into the engine.
+        // A panic need not reach ApplicationHandler::exiting.
+        let (worker, event) = LIFECYCLE.with(|slot| {
+            let Ok(mut state) = slot.try_borrow_mut() else {
+                return (None, None);
+            };
+            let worker = worker_failure.and_then(|message| state.worker_stopped(message, true));
+            (worker, state.fatal(&error))
         });
         crate::audio::web_output::shutdown();
+        emit_lifecycle(worker);
         emit_lifecycle(event);
         status(&error);
         console(info);
@@ -198,8 +221,11 @@ pub fn initialize() {
     // The page's first status lines come before the engine reads its
     // settings: they follow the browser's languages until then.
     crate::i18n::init(None, None);
-    // Fetched while the player picks the game folder; `fonts_ready` waits.
-    let _ = crate::render::text_engine::web_fonts::preload();
+    // Pool workers share the files imported by the page. Fetch once while
+    // the player picks the game folder; the host awaits fonts_ready().
+    if web_sys::window().is_some() {
+        let _ = fonts_ready();
+    }
     crate::util::file_system::set_persistence_callbacks(
         |path, bytes, modified_ms| {
             WRITE.with(|slot| {
@@ -543,12 +569,55 @@ pub(crate) fn take_sfx_output() -> Option<crate::audio::sfx::SfxPlayer> {
     SFX.with(|slot| slot.borrow_mut().take())
 }
 
-/// Resolves once the fonts the engine's first text draws with have been
-/// fetched from `pkg/fonts/` (`render::text_engine::web_fonts`); rejects if
-/// one cannot be. Await it before `start_game` or `start_spawn`.
+// The snippet lives in pkg/snippets/<crate>-<hash>/. Resolve beside the
+// bindings even when a launcher serves its own page at another URL.
+#[wasm_bindgen(
+    inline_js = "export async function veraFetchPackageFile(path, revalidate) {
+    const url = new URL(`../../${path}`, import.meta.url);
+    const response = await fetch(url, revalidate ? {cache: 'no-cache'} : undefined);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return new Uint8Array(await response.arrayBuffer());
+}"
+)]
+extern "C" {
+    #[wasm_bindgen(js_name = veraFetchPackageFile)]
+    pub(crate) fn fetch_package_file(path: &str, revalidate: bool) -> js_sys::Promise;
+}
+
+/// Wait for launch resources, including the fonts used for the first draw
+/// and the packaged ice terrain. A missing font rejects the promise. A
+/// missing terrain file affects only a map that requests the ice tiles.
 #[wasm_bindgen]
 pub fn fonts_ready() -> js_sys::Promise {
-    crate::render::text_engine::web_fonts::preload()
+    use crate::assets::ice_pack::{DIRECTORY, FILE_NAMES};
+    use wasm_bindgen_futures::JsFuture;
+    thread_local! {
+        static READY: std::cell::OnceCell<js_sys::Promise> = const { std::cell::OnceCell::new() };
+    }
+    READY.with(|ready| {
+        ready
+            .get_or_init(|| {
+                let fonts = crate::render::text_engine::web_fonts::preload();
+                let terrain = FILE_NAMES.map(|name| {
+                    let path = format!("{DIRECTORY}/{name}");
+                    let response = JsFuture::from(fetch_package_file(&path, true));
+                    (path, response)
+                });
+                wasm_bindgen_futures::future_to_promise(async move {
+                    for (path, response) in terrain {
+                        match response.await {
+                            Ok(data) => crate::util::file_system::import_file(
+                                format!("/{path}"),
+                                data.unchecked_into::<js_sys::Uint8Array>().to_vec(),
+                            ),
+                            Err(error) => log::warn!("Could not fetch packaged {path}: {error:?}"),
+                        }
+                    }
+                    fonts.await
+                })
+            })
+            .clone()
+    })
 }
 
 #[wasm_bindgen]
@@ -714,7 +783,7 @@ async fn on_pool(
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
         // A panic traps the worker before its sender drops.
-        if let Some(error) = sim_worker::worker_panic() {
+        if let Some(error) = sim_worker::pool_panic() {
             return Err(format!("the map generation stopped: {error}"));
         }
         let pause = js_sys::Promise::new(&mut |resolve, _| {

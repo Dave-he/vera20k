@@ -528,6 +528,19 @@ impl ProcessAssets {
         Ok((rules, projection))
     }
 
+    /// A label in the language in use ([`crate::i18n::label`]): VERA's own
+    /// (`VERA:`) come from its language files, the game's from the loaded
+    /// table, and `fallback` stands in while none is loaded.
+    pub(crate) fn csf_label(&self, key: &str, fallback: &str) -> String {
+        crate::i18n::label(self.csf.as_ref(), key, fallback)
+    }
+
+    /// [`Self::csf_label`] with the key itself standing in while no table is
+    /// loaded (a missing label resolves to the CSF's `MISSING:'key'` text).
+    pub(crate) fn csf_text(&self, key: &str) -> String {
+        self.csf_label(key, key)
+    }
+
     pub(crate) fn audio_catalog(&self) -> Option<&ProcessAudioCatalog> {
         self.audio_catalog.as_ref()
     }
@@ -1404,7 +1417,6 @@ impl ProcessAssets {
     /// Field-level split borrow for a scenario rescan: the scan registers loose
     /// YRO archives, and its PKT titles resolve through the process CSF. Both
     /// fields live on this owner, so the pair is borrowed together.
-    #[cfg(feature = "verax")]
     pub(crate) fn scenario_rescan_sources(
         &mut self,
     ) -> (

@@ -263,12 +263,14 @@ impl Simulation {
     ) -> Result<bool, FrameAdvanceError> {
         let registry = ctx.overlay_registry;
         let mut bridge_state_changed = false;
+        // The warp as this visit read it: the arms below write the live one
+        // (`chrono_warp_mut`, the timer check) through `&mut self`.
         let Some(warp) = self
             .substrate
             .entities
             .get(id)
             .and_then(|entity| entity.chrono_warp())
-            .cloned()
+            .copied()
         else {
             return Ok(bridge_state_changed);
         };
@@ -544,7 +546,7 @@ impl Simulation {
                 .map_or((0, None), |terrain| {
                     let cells = NativeCellQuery::canonical(terrain);
                     let ground =
-                        super::ground_pose::query_ground_height(&cells, coord).unwrap_or(0);
+                        super::ground_pose::query_ground_height(&cells, coord);
                     let cell = cells.lookup_world(coord.x, coord.y);
                     let deck = (cells.flags(cell) & CELL_FLAG_BRIDGE != 0)
                         .then(|| super::ground_pose::deck_surface_z(&cells, cell, ground));

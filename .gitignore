@@ -4,6 +4,7 @@
 **/graphify-out/
 
 config.toml
+/game-files/
 /VERA.INI
 /VERARULES.INI
 
@@ -34,6 +35,7 @@ Thumbs.db
 # by tools.run_test_map; the binary-map rule above is meant for retail maps.
 !/tests/maps/*.map
 !/src/map/bundled/*.map
+!/maps/Arctic_Circle_16_Ice_Passages.map
 *_todo.md
 
 # No trailing slash: a linked worktree reaches the retail INIs through an
@@ -48,6 +50,7 @@ Thumbs.db
 !/docs/rfcs/
 !/docs/wasm.md
 !/docs/sim-thread.md
+!/docs/scale-benchmark.md
 !/docs/ares.md
 !/docs/android.md
 !/docs/ares-side-defaults.md
@@ -107,8 +110,11 @@ Thumbs.db
 !/docs/terrain-deformation.md
 !/docs/ts-ice.md
 !/docs/superweapon-limit.md
+!/docs/shared-goal-field.md
+!/docs/vera-ai.md
 !/docs/dormant-stock-rules.md
 !/docs/ts-ion-cannon.md
+!/docs/ts-webs.md
 !/docs/_config.yml
 !/docs/index.md
 !/docs/menu-reference.md

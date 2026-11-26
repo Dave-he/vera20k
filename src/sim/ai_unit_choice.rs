@@ -209,7 +209,8 @@ pub(crate) fn choose(
             )
         }
     };
-    if let Some(index) = choice
+    if let Some(index) =
+        choice.or_else(|| crate::sim::vera_ai::production_choice(sim, rules, owner, kind))
         && let Some(house) = sim.houses.get_mut(&owner)
     {
         *house.ai_unit_choices_mut().slot_mut(kind) = index;
@@ -476,10 +477,7 @@ fn is_recruitable(
     entity.owner() == owner
         && entity.is_active()
         && !entity.lifecycle.in_limbo()
-        && sim
-            .team_script_vm
-            .team_for_member(entity.stable_id())
-            .is_none()
+        && sim.team_script_vm.team_of(entity.stable_id()).is_none()
         && crate::sim::mission::control::mission_recruitable(rules, entity.mission.effective())
         && entity.seldom.base_defense_response.recruitable_a()
 }

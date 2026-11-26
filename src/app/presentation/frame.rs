@@ -16,9 +16,19 @@
 //! object, the terrain, the rules, the local player's sight) is answered at
 //! capture by the same functions a draw used to call. Records hold only
 //! results that depend on the world, the committed binary frame and the
-//! local player, never on the camera, the cursor or render caches.
+//! local player, never on the cursor or render caches.
+//!
+//! The answers a draw reads on screen (an object's placement, the local
+//! player's sight of it, its status strip) are captured for the objects the
+//! view reaches and left out for the others, which the draw passes by: the
+//! radar reads every object, so every record keeps its radar facts. The
+//! view is the pass-by window around the camera, published each pass, so a
+//! frame answers for the view it stands for; a camera that leaves that
+//! scope drops the frame, and a lent tick, which cannot capture a new one,
+//! holds the camera inside the scope the frame was captured for.
 
 use crate::app::presentation::instances::TetherDraw;
+use crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder;
 use crate::app::presentation::render_pose::RenderPose;
 use crate::map::entities::EntityCategory;
 use crate::render::draw_state::ObserverDrawContext;
@@ -47,6 +57,9 @@ pub(crate) struct Capture<'a> {
     /// The current house's psychic detection sites
     /// (`Simulation::psychic_detection_sites`), when it has any.
     psychic: Option<(InternedId, Vec<(crate::sim::components::DriveCoord, i32)>)>,
+    /// The window the screen answers are captured for: an object the view
+    /// cannot reach is captured without them.
+    pub(crate) scope: Option<crate::app::presentation::instances::PassByWindow>,
 }
 
 impl Capture<'_> {
@@ -74,6 +87,11 @@ pub(crate) struct ObjectRecord {
     is_voxel: bool,
     on_bridge: bool,
     ion_blast_lift: i8,
+    /// Whether the frame captured the object's screen answers (its
+    /// placement, the local player's sight of it and its status strip): an
+    /// object the view could not reach is captured without them, and the
+    /// draw passes it by.
+    scoped: bool,
     pub(crate) position: crate::sim::components::Position,
     /// The barrel's facing and elevation are the pose's `turret` and
     /// `barrel`, read at the same frame.
@@ -147,6 +165,7 @@ pub(crate) struct ObjectRecord {
     pub(crate) seen: Seen,
     /// What its status strip reads (`ui_overlays`).
     pub(crate) hud: crate::app::presentation::ui_overlays::HudFacts,
+
     /// What the scene's other drawers read of it (`frame_scene`).
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFacts,
 }
@@ -305,7 +324,7 @@ impl LocomotorView {
 }
 
 /// What placing an object reads of the world beside the object.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Place {
     /// `sim::movement::ground_pose::object_world_z_leptons` on the live map.
     pub(crate) world_z_leptons: i32,
@@ -543,10 +562,26 @@ impl Place {
                 }),
         }
     }
+
+    /// The facts the radar reads of every object, whether or not the view
+    /// reaches it: its centre (`object_center_xy`) and its height without
+    /// the map (`object_world_z_leptons(entity, None)`). The radar places
+    /// every object it tracks by them
+    /// (`render::radar::visibility`), so they are not screen facts and
+    /// stay in a record the view passed by.
+    fn radar_facts(entity: &GameEntity) -> Self {
+        Self {
+            center_xy: crate::sim::movement::ground_pose::object_center_xy(entity),
+            world_z_leptons_off_map: crate::sim::movement::ground_pose::object_world_z_leptons(
+                entity, None,
+            ),
+            ..Self::default()
+        }
+    }
 }
 
 /// What the local player sees of an object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Seen {
     /// `instances::observer_draw_context` for the local player.
     pub(crate) observer: ObserverDrawContext,
@@ -610,14 +645,33 @@ impl Seen {
 impl ObjectRecord {
     fn capture(entity: &GameEntity, at: &Capture<'_>) -> Self {
         let pose = RenderPose::read(entity, at.binary_frame);
-        let answers = Answers::of(entity);
         // `object_location` on the live map, which placing, the HUD and the
         // radar all read.
         let location =
             crate::sim::movement::ground_pose::object_location(entity, at.sim.resolved_terrain());
-        let place = Place::of(entity, &pose, location.z, at);
-        let seen = Seen::of(entity, at);
-        let hud = crate::app::presentation::ui_overlays::HudFacts::capture(entity, at, location);
+        // The screen answers are captured for the objects the view can
+        // reach; the others keep their state and their radar facts, and the
+        // draw passes them by.
+        let span = crate::app::presentation::display_members::ScreenSpan::of_parts(
+            &pose,
+            entity.category(),
+            &entity.position,
+        );
+        let scoped = at.scope.is_none_or(|scope| scope.reaches(span));
+        let answers = Answers::of(entity);
+        let (place, seen, hud) = if scoped {
+            (
+                Place::of(entity, &pose, location.z, at),
+                Seen::of(entity, at),
+                crate::app::presentation::ui_overlays::HudFacts::capture(entity, at, location),
+            )
+        } else {
+            (
+                Place::radar_facts(entity),
+                Seen::default(),
+                crate::app::presentation::ui_overlays::HudFacts::outside_view(entity, at, location),
+            )
+        };
         let scene =
             crate::app::presentation::frame_scene::SceneFacts::capture(entity, at, location);
         let tether_draw =
@@ -710,6 +764,7 @@ impl ObjectRecord {
             place,
             seen,
             hud,
+            scoped,
             scene,
             pose,
             shp_body_facing: if at.rules().ares() {
@@ -751,6 +806,13 @@ impl ObjectRecord {
 
     pub(crate) fn body_facing_current(&self, frame: u32) -> u16 {
         self.body_facing.current(frame)
+    }
+
+    /// Whether the frame captured this object's screen answers: an object
+    /// the view could not reach is captured without them, and the draw
+    /// passes it by.
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scoped
     }
 
     pub(crate) fn is_object_alive(&self) -> bool {
@@ -1194,6 +1256,98 @@ impl Flashing {
     }
 }
 
+/// Where a frame's ascending record ids hold each id, found without searching
+/// all of them: the id range is cut into buckets of `1 << shift` ids, no more
+/// buckets than records, and `starts` keeps each bucket's first slot, so an
+/// id's search covers only its own bucket. It answers as a search of every id
+/// would.
+#[derive(Debug, Default)]
+struct SlotIndex {
+    /// The first record's id.
+    base: u64,
+    shift: u32,
+    /// Each bucket's first slot, then the record count.
+    starts: Vec<u32>,
+}
+
+impl SlotIndex {
+    fn of(ids: &[u64]) -> Self {
+        let (Some(&base), Some(&last)) = (ids.first(), ids.last()) else {
+            return Self::default();
+        };
+        debug_assert!(ids.is_sorted_by(|a, b| a < b), "record ids ascend");
+        // Buckets wider than the ids' mean gap.
+        let gap = (last - base) / ids.len() as u64;
+        let shift = (u64::BITS - gap.leading_zeros()).min(u64::BITS - 1);
+        let buckets = (last - base) >> shift;
+        let mut starts = Vec::with_capacity(buckets as usize + 2);
+        let mut slot = 0;
+        for bucket in 0..=buckets {
+            while ids
+                .get(slot)
+                .is_some_and(|&id| (id - base) >> shift < bucket)
+            {
+                slot += 1;
+            }
+            starts.push(slot as u32);
+        }
+        starts.push(ids.len() as u32);
+        Self {
+            base,
+            shift,
+            starts,
+        }
+    }
+
+    /// `id`'s slot in `ids`, the ids this index was built of.
+    fn slot(&self, ids: &[u64], id: u64) -> Option<usize> {
+        let bucket = usize::try_from(id.checked_sub(self.base)? >> self.shift).ok()?;
+        let start = *self.starts.get(bucket)? as usize;
+        let end = *self.starts.get(bucket + 1)? as usize;
+        let at = ids.get(start..end)?.binary_search(&id).ok()?;
+        Some(start + at)
+    }
+}
+
+/// What a frame lists of its records, in their order: each one's id, with
+/// its index, and screen span, and the slots of the Structures and of the
+/// records that may draw a line.
+struct Listed {
+    ids: Vec<u64>,
+    index: SlotIndex,
+    spans: Vec<crate::app::presentation::display_members::ScreenSpan>,
+    structures: Vec<usize>,
+    line_sources: Vec<usize>,
+}
+
+impl Listed {
+    fn of(objects: &[ObjectRecord]) -> Self {
+        let mut listed = Self {
+            ids: Vec::with_capacity(objects.len()),
+            index: SlotIndex::default(),
+            spans: Vec::with_capacity(objects.len()),
+            structures: Vec::new(),
+            line_sources: Vec::new(),
+        };
+        for (slot, object) in objects.iter().enumerate() {
+            listed.ids.push(object.id);
+            listed
+                .spans
+                .push(crate::app::presentation::display_members::ScreenSpan::of(
+                    object,
+                ));
+            if object.category() == EntityCategory::Structure {
+                listed.structures.push(slot);
+            }
+            if object.may_draw_a_line() {
+                listed.line_sources.push(slot);
+            }
+        }
+        listed.index = SlotIndex::of(&listed.ids);
+        listed
+    }
+}
+
 /// Every stored object's record, for one world state and local player.
 #[derive(Debug, Default)]
 pub(crate) struct PresentationFrame {
@@ -1203,6 +1357,8 @@ pub(crate) struct PresentationFrame {
     /// searches. A draw asks for every Display member, and a search over the
     /// records themselves lands on a different large record at each step.
     ids: Vec<u64>,
+    /// Where in `ids` each id's search starts ([`SlotIndex`]).
+    index: SlotIndex,
     /// Each record's screen span, in the same order: what the object loop
     /// culls from without reading the record.
     spans: Vec<crate::app::presentation::display_members::ScreenSpan>,
@@ -1213,47 +1369,38 @@ pub(crate) struct PresentationFrame {
     /// ([`ObjectRecord::may_draw_a_line`], [`Self::line_sources`]).
     line_sources: Vec<usize>,
     /// The Display members of the world this frame was captured from, filed
-    /// by the first draw that asks ([`Self::display_members`]).
+    /// by the first read ([`Self::display_members`]): before a tick is lent
+    /// (`SimHost::lend`), or by the first draw.
     display_members:
         crate::util::sync::OnceLock<crate::app::presentation::display_members::DisplayMembers>,
-    /// The Display order of the world this frame was captured from, built by
-    /// the first live-world read or before publishing a detached copy. The frame is
-    /// dropped before that world can change, so every later draw of it reads
-    /// the same order.
-    display_order: crate::util::sync::OnceLock<
-        crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder,
-    >,
-    /// The rules the world was captured under, which the Ground draw order
-    /// reads (`Simulation::ground_draw_order`).
-    resources: CapturedRules,
+    /// The Display order of the world this frame was captured from, sorted
+    /// beside its records: Ground sorts by the objects, which the world copy
+    /// a lent tick's draws read leaves out.
+    display_order: NativeDisplayOrder,
     /// Every anim's absolute coordinate (`Simulation::anim_absolute_coord`),
     /// which an attached anim takes from its owner object.
     anim_coords: crate::util::lookup_hash::LookupMap<u64, crate::sim::anim_class::AnimWorldCoord>,
     /// Object+88's held canopy identities, copied from GameEntity at capture.
     /// The frame rebuilds this sparse lookup each time; ordinary objects add no entry.
     parachute_animations: crate::util::lookup_hash::LookupMap<u64, u64>,
+    /// Each control group's members, with the queued assignments
+    /// (`Simulation::projected_control_groups`), for the group digits
+    /// (`ui_overlays`).
+    control_groups: [Vec<u64>; 10],
     /// What the scene's other drawers read of the world's objects
     /// (`frame_scene`).
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
     /// Whether the current house has psychic detection sites.
     pub(crate) psychic_detection: bool,
-}
-
-/// The resources a frame was captured under; none for a default frame.
-#[derive(Default)]
-struct CapturedRules(Option<std::sync::Arc<crate::sim::runtime::SimResources>>);
-
-impl std::fmt::Debug for CapturedRules {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CapturedRules")
-    }
+    /// The window the screen answers were captured for, and the camera it
+    /// was published with: this frame's scope.
+    scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
 }
 
 impl PresentationFrame {
-    /// Release the live match's resources before the host accepts its next Rules write.
-    /// Freeing the frame's 20,000 object records can still run on the pool.
-    pub(crate) fn retire(mut self: Box<Self>) {
-        self.resources.0 = None;
+    /// Free the frame's 20,000 object records on the pool. The frame holds
+    /// none of the match's resources, so a Rules write need not wait for it.
+    pub(crate) fn retire(self: Box<Self>) {
         crate::sim::parallel::drop_on_pool(self);
     }
 
@@ -1264,6 +1411,7 @@ impl PresentationFrame {
         runtime: &SimRuntime,
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
         status_rows: bool,
+        scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
     ) -> Self {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
@@ -1276,6 +1424,7 @@ impl PresentationFrame {
             observer_id,
             sidebar_types,
             status_rows,
+            scope: scope.map(|(window, _camera)| window),
             cells: sim
                 .resolved_terrain()
                 .map(crate::map::resolved_terrain::NativeCellQuery::isolated),
@@ -1286,14 +1435,41 @@ impl PresentationFrame {
                 (!sites.is_empty()).then_some((viewer, sites))
             }),
         };
-        // The scene frame reads no record, so it is captured beside them.
-        let mut objects = Vec::new();
+        // What reads no record is captured beside the records, each part a
+        // task of the pool: the Display order, and the anims' coordinates,
+        // the parachutes and the control groups together. The scene frame is
+        // captured here.
+        let mut display_order = None;
+        let mut anim_coords = Default::default();
+        let mut parachute_animations = Default::default();
+        let mut control_groups = Default::default();
+        let mut records = None;
         let mut scene = None;
+        let sort = || display_order = Some(NativeDisplayOrder::from_world(sim, Some(at.rules())));
+        let gather = || {
+            anim_coords = sim.anim_absolute_coords().collect();
+            parachute_animations = sim
+                .entities()
+                .values()
+                .filter_map(|entity| {
+                    entity
+                        .parachute_animation()
+                        .map(|animation| (entity.stable_id(), animation))
+                })
+                .collect();
+            control_groups = sim.projected_control_groups();
+        };
+        let record = || {
+            let objects = sim
+                .entities()
+                .par_map(|_, entity| ObjectRecord::capture(entity, &at));
+            records = Some((Listed::of(&objects), objects));
+        };
         crate::sim::parallel::alongside(
             || {
-                objects = sim
-                    .entities()
-                    .par_map(|_, entity| ObjectRecord::capture(entity, &at));
+                crate::sim::parallel::alongside(sort, || {
+                    crate::sim::parallel::alongside(gather, record)
+                })
             },
             || {
                 scene = Some(crate::app::presentation::frame_scene::SceneFrame::capture(
@@ -1302,53 +1478,52 @@ impl PresentationFrame {
             },
         );
         let scene = scene.expect("captured beside the records");
-        let anim_coords = sim.anim_absolute_coords().collect();
-        let parachute_animations = sim
-            .entities()
-            .values()
-            .filter_map(|entity| {
-                entity
-                    .parachute_animation()
-                    .map(|animation| (entity.stable_id(), animation))
-            })
-            .collect();
+        let display_order = display_order.expect("sorted beside the records");
+        let (listed, objects) = records.expect("captured on the pool");
+        let Listed {
+            ids,
+            index,
+            spans,
+            structures,
+            line_sources,
+        } = listed;
         let psychic_detection = at.psychic.is_some();
-        let mut ids = Vec::with_capacity(objects.len());
-        let mut spans = Vec::with_capacity(objects.len());
-        let mut structures = Vec::new();
-        let mut line_sources = Vec::new();
-        for (slot, object) in objects.iter().enumerate() {
-            ids.push(object.id);
-            spans.push(crate::app::presentation::display_members::ScreenSpan::of(
-                object,
-            ));
-            if object.category() == EntityCategory::Structure {
-                structures.push(slot);
-            }
-            if object.may_draw_a_line() {
-                line_sources.push(slot);
-            }
-        }
         Self {
             objects,
+            index,
             ids,
             spans,
             structures,
             line_sources,
             display_members: Default::default(),
-            display_order: Default::default(),
-            resources: CapturedRules(Some(runtime.resources.clone())),
+            display_order,
             anim_coords,
             parachute_animations,
+            control_groups,
             scene,
             psychic_detection,
+            scope,
         }
     }
 
+    /// The camera positions this frame's scope still covers: the camera it
+    /// was captured for, by the margin its window admits with. `None` for a
+    /// frame without a scope, which covers every view.
+    pub(crate) fn camera_range(&self) -> Option<([f32; 2], [f32; 2])> {
+        self.scope
+            .map(|(window, camera)| window.camera_range(camera))
+    }
+
+    /// Whether `camera` is still inside this frame's scope.
+    pub(crate) fn covers_camera(&self, camera: [f32; 2]) -> bool {
+        self.camera_range().is_none_or(|(min, max)| {
+            camera[0] >= min[0] && camera[0] <= max[0] && camera[1] >= min[1] && camera[1] <= max[1]
+        })
+    }
+
     pub(crate) fn object(&self, id: u64) -> Option<&ObjectRecord> {
-        self.ids
-            .binary_search(&id)
-            .ok()
+        self.index
+            .slot(&self.ids, id)
             .and_then(|slot| self.record_at(slot))
     }
 
@@ -1357,7 +1532,7 @@ impl PresentationFrame {
         &self,
         id: u64,
     ) -> Option<(usize, crate::app::presentation::display_members::ScreenSpan)> {
-        let slot = self.ids.binary_search(&id).ok()?;
+        let slot = self.index.slot(&self.ids, id)?;
         Some((slot, *self.spans.get(slot)?))
     }
 
@@ -1377,18 +1552,10 @@ impl PresentationFrame {
         })
     }
 
-    /// `sim`'s draw order for this frame's draws. `sim` is the world the
-    /// frame was captured from.
-    pub(crate) fn display_order(
-        &self,
-        sim: &Simulation,
-    ) -> &crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder {
-        self.display_order.get_or_init(|| {
-            crate::app::presentation::render::draw_plan_lowering::NativeDisplayOrder::from_world(
-                sim,
-                self.resources.0.as_ref().map(|resources| &resources.rules),
-            )
-        })
+    /// The draw order of the world this frame was captured from, for every
+    /// draw of it.
+    pub(crate) fn display_order(&self) -> &NativeDisplayOrder {
+        &self.display_order
     }
 
     /// `Simulation::anim_absolute_coord` of anim `id`.
@@ -1399,6 +1566,12 @@ impl PresentationFrame {
     /// `GameEntity::parachute_animation` of object `id` at capture.
     pub(crate) fn parachute_animation(&self, id: u64) -> Option<u64> {
         self.parachute_animations.get(&id).copied()
+    }
+
+    /// Each control group's members at capture, with the queued assignments
+    /// (`Simulation::projected_control_groups`).
+    pub(crate) fn control_groups(&self) -> &[Vec<u64>; 10] {
+        &self.control_groups
     }
 
     /// Whether `object` stands for its own sound handles
@@ -1458,12 +1631,32 @@ impl PresentationFrame {
         Self::of_test_with_status_rows(sim, rules, false)
     }
 
+    /// [`Self::of_test_with_status_rows`], capturing the screen answers for
+    /// the objects the view `scope` reaches.
+    pub(crate) fn of_test_with_scope(
+        sim: &Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
+    ) -> Self {
+        Self::of_test_captured(sim, rules, false, scope)
+    }
+
     /// [`Self::of_test`], capturing VERA's Convenience Help rows when
     /// `status_rows`.
     pub(crate) fn of_test_with_status_rows(
         sim: &Simulation,
         rules: &crate::rules::ruleset::RuleSet,
         status_rows: bool,
+    ) -> Self {
+        Self::of_test_captured(sim, rules, status_rows, None)
+    }
+
+    /// [`Self::of_test_with_status_rows`], capturing for the view `scope`.
+    fn of_test_captured(
+        sim: &Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+        status_rows: bool,
+        scope: Option<(crate::app::presentation::instances::PassByWindow, [f32; 2])>,
     ) -> Self {
         let mut simulation = sim.clone();
         // A fixture may have interned its objects' names elsewhere: give the
@@ -1485,7 +1678,7 @@ impl PresentationFrame {
             simulation,
             resources: std::sync::Arc::new(crate::sim::runtime::SimResources::new(rules.clone())),
         };
-        Self::capture(&runtime, &types, status_rows)
+        Self::capture(&runtime, &types, status_rows, scope)
     }
 }
 

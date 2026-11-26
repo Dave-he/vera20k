@@ -118,6 +118,9 @@ pub(crate) struct SimHost {
     /// Whether frames capture VERA's Convenience Help status rows
     /// ([`Self::show_status_rows`]); off, the capture skips them.
     status_rows: bool,
+    /// The camera and the pass-by window around it, published each pass:
+    /// the view the next capture answers for.
+    view: Option<([f32; 2], crate::app::presentation::instances::PassByWindow)>,
     /// Global B04474 and its comparison timer (`FrameChecksumState`):
     /// process state that launch and load retain, written and compared only
     /// inside a multiplayer tick.
@@ -178,20 +181,43 @@ impl SimHost {
     /// changes nothing; there this also starts the simulation worker for the
     /// first scenario that can use it.
     pub(crate) fn pass_may_run(&mut self, wait: bool) -> bool {
+        let ended = self.job_ended();
         #[cfg(all(
             feature = "wasm-threads",
             target_arch = "wasm32",
             target_os = "unknown"
         ))]
+        if ended {
+            self.worker_step();
+        }
+        ended || (wait && !BROWSER_THREADS)
+    }
+
+    /// The browser's simulation worker: start it for the first scenario that
+    /// can use it, and notice when it stopped. A worker that stopped lends
+    /// nothing more, so the game ticks on the main thread.
+    #[cfg(all(
+        feature = "wasm-threads",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    ))]
+    fn worker_step(&mut self) {
+        use crate::web::sim_worker;
+
         if let Some(worker) = &mut self.worker {
-            worker.running |= worker.ready.load(std::sync::atomic::Ordering::Acquire);
-        } else if self.is_installed()
-            && sim_thread_available()
-            && crate::web::sim_worker::available()
-        {
+            if sim_worker::stopped() {
+                // The worker is gone: it lends nothing more, so the game
+                // ticks on the main thread.
+                worker.running = false;
+                if self.is_installed() {
+                    sim_worker::report_worker_failure();
+                }
+            } else {
+                worker.running = worker.ready.load(std::sync::atomic::Ordering::Acquire);
+            }
+        } else if self.is_installed() && sim_thread_available() && sim_worker::available() {
             self.worker = Some(SimWorker::spawn());
         }
-        self.job_ended() || (wait && !BROWSER_THREADS)
     }
 
     /// Have the simulation thread call `wake` whenever a lent job ends.
@@ -214,16 +240,7 @@ impl SimHost {
             return true;
         }
         let worker = self.worker.as_ref().expect("a lent runtime has a worker");
-        self.ended = worker.returned.take();
-        // A worker's panic aborts it, so its tick never comes back.
-        #[cfg(all(
-            feature = "wasm-threads",
-            target_arch = "wasm32",
-            target_os = "unknown"
-        ))]
-        if self.ended.is_none() {
-            crate::web::sim_worker::raise_worker_panic();
-        }
+        self.ended = worker.try_return();
         self.ended.is_some()
     }
 
@@ -377,26 +394,57 @@ impl SimHost {
         }
     }
 
-    /// Capture the frame of the home runtime, and with `world` the copy of
-    /// the world drawing reads beside it.
+    /// Capture the frame of the home runtime, and with `world` its Display
+    /// members and the copy of the world drawing reads beside it.
     fn capture_frame(&mut self, world: bool) {
         let _ = self.frame();
         if world
             && self.presentation.is_none()
             && let (Some(frame), Some(runtime)) = (self.frame.get(), self.runtime.as_mut())
         {
+            // The cursor's pick and every draw read the Display members. Filed
+            // now, while the pool is idle, no draw beside the lent tick files
+            // them on the pool the tick works on.
+            frame.display_members(&runtime.simulation);
             let viewer = runtime.simulation.session().current_house();
             let reuse = self.spare.take();
             let started = Instant::now();
-            // Box selection (AddSelectable 0x006D9EF0) can ask for the order
-            // before drawing. Sort while the Ground objects are still attached.
-            frame.display_order(&runtime.simulation);
             self.presentation = Some(Box::new(runtime.presentation_copy(viewer, reuse)));
             let mut costs = self.snapshot_costs.get();
             costs.copy += started.elapsed();
             costs.copies += 1;
             self.snapshot_costs.set(costs);
         }
+    }
+
+    /// The camera and the pass-by window around it, for the frame's screen
+    /// answers. A camera that leaves the standing frame's scope drops that
+    /// frame, so the next read captures one for the new view.
+    pub(crate) fn set_view(
+        &mut self,
+        camera: [f32; 2],
+        window: crate::app::presentation::instances::PassByWindow,
+    ) {
+        self.view = Some((camera, window));
+        if !self.lent
+            && self
+                .frame
+                .get()
+                .is_some_and(|frame| !frame.covers_camera(camera))
+        {
+            self.forget_frame();
+        }
+    }
+
+    /// The camera positions the standing frame's scope still covers, while a
+    /// tick is lent: the camera may not leave them, or the picture would
+    /// show objects the frame did not answer for. A home world drops its
+    /// frame instead, so the camera is free there.
+    pub(crate) fn frame_camera_limit(&self) -> Option<([f32; 2], [f32; 2])> {
+        if !self.lent {
+            return None;
+        }
+        self.frame.get().and_then(|frame| frame.camera_range())
     }
 
     /// What drawing reads of the objects: the frame the lent tick started
@@ -413,6 +461,7 @@ impl SimHost {
                 runtime,
                 &self.sidebar_types,
                 self.status_rows,
+                self.view.map(|(camera, window)| (window, camera)),
             ));
             let mut costs = self.snapshot_costs.get();
             costs.capture += started.elapsed();
@@ -645,6 +694,30 @@ impl SimWorker {
         }
     }
 
+    fn try_return(&self) -> Option<Returned> {
+        // A worker that stopped after returning the tick still delivered it:
+        // its result wins. A tick that never comes back, with a failure
+        // recorded, is a lost world, and the launch ends there.
+        #[cfg(all(
+            feature = "wasm-threads",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        ))]
+        let failure = crate::web::sim_worker::worker_failure();
+        let returned = self.returned.take();
+        #[cfg(all(
+            feature = "wasm-threads",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        ))]
+        if returned.is_none()
+            && let Some(detail) = failure
+        {
+            crate::web::sim_worker::raise_worker_panic(detail);
+        }
+        returned
+    }
+
     /// Wait for the lent runtime to come back.
     fn wait(&self) -> Returned {
         // A wait on another thread traps on the browser's main thread, so
@@ -655,10 +728,9 @@ impl SimWorker {
             target_os = "unknown"
         ))]
         loop {
-            if let Some(returned) = self.returned.take() {
+            if let Some(returned) = self.try_return() {
                 return returned;
             }
-            crate::web::sim_worker::raise_worker_panic();
             std::hint::spin_loop();
         }
         #[cfg(not(all(
@@ -863,6 +935,54 @@ mod tests {
         assert!(host.lend(Box::new(|_| Box::new(()))));
         assert!(host.take_job_result().is_some());
         assert_eq!((host.lent_jobs, host.early_returns), (2, 1));
+    }
+
+    /// Drawing reads no trigger, so a lent tick's world copy holds none:
+    /// debug builds refuse the read, and the live world keeps its own.
+    #[test]
+    fn the_world_copy_leaves_the_triggers_with_the_live_world() {
+        let mut runtime = SimRuntime::from_simulation(Simulation::new());
+        runtime
+            .simulation
+            .set_trigger_variable_for_test(true, 3, true);
+        let copy = runtime.presentation_copy(None, None);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy.simulation.global_variables()
+        }));
+        assert_eq!(refused.is_err(), cfg!(debug_assertions));
+        assert!(runtime.simulation.global_variables()[3]);
+    }
+
+    /// The world copy clones the anims beside the rest of the world: the
+    /// copy draws the live world's anims, and the live world keeps them.
+    #[test]
+    fn the_world_copy_holds_the_anims_the_live_world_keeps() {
+        use crate::rules::{art_data::ArtRegistry, ini_parser::IniFile, ruleset::RuleSet};
+        use crate::sim::{anim_class::AnimWorldCoord, components::AnimClassSpawnDescriptor};
+        let rules_ini = IniFile::from_str("[Animations]\n0=FIRE\n");
+        let art_ini = IniFile::from_str("[FIRE]\nEnd=20\n");
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini).unwrap();
+        rules.install_art_data(ArtRegistry::from_ini(&art_ini));
+        rules.bind_anim_frame_count_for_test("FIRE", 20);
+        let mut sim = Simulation::with_seed(31);
+        let fire = sim.intern("FIRE");
+        let coord = AnimWorldCoord {
+            x: 16512,
+            y: 16512,
+            z: 0,
+        };
+        let (rx, ry, sub_x, sub_y, z) = coord.to_cell_sub_z();
+        let anim = sim
+            .spawn_anim_at_world(
+                &rules,
+                AnimClassSpawnDescriptor::new(fire, rx, ry, sub_x, sub_y, z),
+                coord,
+            )
+            .unwrap();
+        let mut runtime = SimRuntime::from_simulation(sim);
+        let copy = runtime.presentation_copy(None, None);
+        assert!(copy.simulation.anim(anim).is_some());
+        assert!(runtime.simulation.anim(anim).is_some());
     }
 
     /// A frame answers every type the sidebar has asked of the scenario. A
