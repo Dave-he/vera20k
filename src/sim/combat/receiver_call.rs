@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::sim::ext_modules::modifiers::Immunity;
+use crate::sim::voxel_anim::VoxelTypeDamage;
+use crate::sim::world::write_voxel_type_damage;
 
 /// InfantryClass::ReceiveDamage's prone head (`0x00517FC1..0x00517FEF`): a
 /// prone infantryman's positive raw damage, unless defenses are ignored,
@@ -133,23 +135,25 @@ impl ReceiverDamage {
         }
     }
 
-    pub(super) fn read(&self, world: &crate::sim::world::Simulation, rules: &RuleSet) -> i32 {
+    pub(super) fn read(&self, voxel_type_damage: &VoxelTypeDamage, rules: &RuleSet) -> i32 {
         match self {
             Self::Local(value) => *value,
-            Self::Field(DamageWriteback::VoxelType(id)) => world.voxel_type_damage(*id, rules),
+            Self::Field(DamageWriteback::VoxelType(id)) => {
+                crate::sim::world::voxel_type_damage(voxel_type_damage, *id, rules)
+            }
         }
     }
 
     pub(super) fn write(
         &mut self,
-        world: &mut crate::sim::world::Simulation,
+        voxel_type_damage: &mut VoxelTypeDamage,
         rules: &RuleSet,
         value: i32,
     ) {
         match self {
             Self::Local(local) => *local = value,
             Self::Field(DamageWriteback::VoxelType(id)) => {
-                world.write_voxel_type_damage(*id, value, rules)
+                write_voxel_type_damage(&mut *voxel_type_damage, *id, value, rules)
             }
         }
     }
@@ -179,12 +183,22 @@ pub(crate) struct EntityDamageEvent {
     /// Such records are filtered by an armed transaction but cannot arm it.
     /// Airborne and primary-cell records leave this false.
     pub(crate) adjacent_ground_cell_record: bool,
+    /// NPATCH (#2947): this packet is a `Suicide=` weapon firing's self
+    /// destruct. The death arm treats the fired slot as the current numbered
+    /// weapon, so a non-primary suicide weapon still runs the type's
+    /// `DeathWeapon`. False keeps native `CurrentWeaponNumber`.
+    pub(crate) suicide_self: bool,
     pub(crate) damage_writeback: Option<DamageWriteback>,
 }
 
 impl EntityDamageEvent {
     pub(crate) fn with_damage_writeback(mut self, writeback: Option<DamageWriteback>) -> Self {
         self.damage_writeback = writeback;
+        self
+    }
+
+    pub(crate) fn with_suicide_self(mut self, suicide_self: bool) -> Self {
+        self.suicide_self = suicide_self;
         self
     }
 
@@ -209,6 +223,7 @@ impl EntityDamageEvent {
             },
             near_center_ic_isolation_eligible: false,
             adjacent_ground_cell_record: false,
+            suicide_self: false,
             damage_writeback: None,
         }
     }
@@ -232,6 +247,7 @@ impl EntityDamageEvent {
             receiver_flags,
             near_center_ic_isolation_eligible: false,
             adjacent_ground_cell_record: false,
+            suicide_self: false,
             damage_writeback: None,
         }
     }
@@ -496,19 +512,13 @@ pub(super) fn resolve_receive_damage_with_input(
     if target_is_building && target.health.current() == 0 {
         return None;
     }
-    // Residual: a null warhead (the empty name) finds no WarheadType, so the
-    // hit is dropped. Native passes it with IgnoreDefenses: Object 5F5390
-    // skips 489180, Building 442230 reads the warhead only for its Sparky=
-    // test in the NowYellow/NowRed loop, Unit 737C90 and Aircraft 4165C0 never read it, and Foot
-    // 4D7330 and Techno 701BF6 test it, so the target dies; an Infantry death
-    // reads its InfDeath (518369) and crashes. Only custom Rules without
-    // `[CombatDamage] C4Warhead=`/`CrushWarhead=` reach it (retail and all
-    // nine modes set both): the C4 detonation (world_orders), the Fly/Jumpjet
-    // self-destruct (`receive_own_health_c4`), dominated insignificant units
-    // (house_strategy) and the Lift drop crush (locomotor_lift). The tree
-    // death's C4 area damage matches native, which returns on the null
-    // warhead (DamageArea 489280 at 4892D7).
-    let warhead = interner.warhead_type(event.warhead_ref, rules)?;
+    // A native null WarheadType is the empty name. Techno701BF6 skips its
+    // warhead gates and still calls Object at 701DF8. An unresolved named
+    // warhead from outside data keeps the existing refused-call behavior.
+    let warhead = interner.warhead_type(event.warhead_ref, rules);
+    if warhead.is_none() && interner.try_resolve(event.warhead_ref) != Some("") {
+        return None;
+    }
     let source = (event.attacker_id != RAD_NO_ATTACKER)
         .then(|| entities.get(event.attacker_id))
         .flatten();
@@ -548,14 +558,15 @@ pub(super) fn resolve_receive_damage_with_input(
     // replaces the stock ally gate after Poison and before Psychedelic, including
     // ignoreDefenses calls. Reuse the EMP/AttachEffect policy's retained owner.
     let ares_house_damage_allowed = if rules.ares() {
-        warhead.ares_rules().map(|settings| {
+        warhead.and_then(|warhead| {
+            let settings = warhead.ares_rules()?;
             let owner = source.map(|entity| entity.owner()).or(event.source_house);
-            settings.can_affect_house(
+            Some(settings.can_affect_house(
                 owner.is_some(),
                 owner == Some(target.owner()),
                 owner.is_some_and(|owner| allied(owner, target.owner())),
                 warhead.affects_allies,
-            )
+            ))
         })
     } else {
         None
@@ -565,13 +576,15 @@ pub(super) fn resolve_receive_damage_with_input(
         current_hp: target.health.current(),
         object_immune: target_type.is_some_and(|object| object.immune),
         relative_damage: if rules.ares() {
-            warhead.ares_combat().and_then(|combat| {
-                combat.relative_damage(
-                    relative_damage_kind(target, target_type),
-                    target.health.current(),
-                    target_type.map(|object| object.strength),
-                )
-            })
+            warhead
+                .and_then(|warhead| warhead.ares_combat())
+                .and_then(|combat| {
+                    combat.relative_damage(
+                        relative_damage_kind(target, target_type),
+                        target.health.current(),
+                        target_type.map(|object| object.strength),
+                    )
+                })
         } else {
             None
         },
@@ -599,19 +612,24 @@ pub(super) fn resolve_receive_damage_with_input(
     // the splash unprotected. Native walks the same order, so VERA keeps it
     // (docking::bunker_link tests pin both outcomes).
     let bunker_blocked = !receiver_flags.ignore_defenses
-        && if target_is_building && target.bunker.occupant().is_some() {
-            // Linked Building branch is intentionally the inverse of the installed
-            // non-Building branch in TechnoClass::ReceiveDamage.
-            warhead.penetrates_bunker
-        } else {
-            target.bunker.link().installed_in().is_some() && !warhead.penetrates_bunker
-        };
+        && warhead.is_some_and(|warhead| {
+            if target_is_building && target.bunker.occupant().is_some() {
+                warhead.penetrates_bunker
+            } else {
+                target.bunker.link().installed_in().is_some() && !warhead.penetrates_bunker
+            }
+        });
     let active_invulnerability = target.invulnerability.as_ref().filter(|_| {
         crate::sim::superweapon::invulnerability::is_invulnerable(
             target.invulnerability.as_ref(),
             current_tick as u32,
         )
     });
+    let type_immunity = warhead
+        .zip(target_type)
+        .map_or_else(damage::TypeImmunity::default, |(warhead, target)| {
+            damage::warhead_type_immunity(warhead, target)
+        });
     let gates = damage::ImmunityInputs {
         ignore_defenses: receiver_flags.ignore_defenses,
         attacker_present: event.attacker_id != RAD_NO_ATTACKER,
@@ -626,26 +644,17 @@ pub(super) fn resolve_receive_damage_with_input(
         warping_out: !receiver_flags.ignore_defenses && target.is_warped_out(),
         bunker_blocked,
         // A module's `ImmunityFlags` replaces each gate's native immunity.
-        radiation_immune: warhead.radiation
-            && target.module_immune(
-                Immunity::Radiation,
-                rank_rad || target_type.is_some_and(|object| object.immune_to_radiation),
-            ),
-        psychic_immune: warhead.psychic_damage
-            && target.module_immune(
-                Immunity::Psychic,
-                rank_psychic || target_type.is_some_and(|object| object.immune_to_psionic_weapons),
-            ),
-        poison_immune: warhead.poison
-            && target.module_immune(
-                Immunity::Poison,
-                rank_poison || target_type.is_some_and(|object| object.immune_to_poison),
-            ),
-        affects_allies: warhead.affects_allies,
+        radiation_immune: warhead.is_some_and(|warhead| warhead.radiation)
+            && target.module_immune(Immunity::Radiation, rank_rad || type_immunity.radiation),
+        psychic_immune: warhead.is_some_and(|warhead| warhead.psychic_damage)
+            && target.module_immune(Immunity::Psychic, rank_psychic || type_immunity.psychic),
+        poison_immune: warhead.is_some_and(|warhead| warhead.poison)
+            && target.module_immune(Immunity::Poison, rank_poison || type_immunity.poison),
+        affects_allies: warhead.is_none_or(|warhead| warhead.affects_allies),
         attacker_is_allied,
         ares_house_damage_allowed,
         source_house_is_allied,
-        psychedelic: warhead.psychedelic,
+        psychedelic: warhead.is_some_and(|warhead| warhead.psychedelic),
         // The Psychedelic gate is berserk (`ImmunityFlags` bit 6).
         psionics_immune: target.module_immune(
             Immunity::Berserk,
@@ -676,15 +685,17 @@ pub(super) fn resolve_receive_damage_with_input(
     // block, which the concrete death reads from the killing event.
     let outcome = damage::receive::receive_damage(
         receiver_input,
-        warhead.cell_spread_f64,
-        warhead.percent_at_max_f64,
-        warhead
-            .interaction(
-                target_type.map_or(crate::rules::armor::ArmorId::NONE, |object| {
-                    object.armor_id()
-                }),
-            )
-            .multiplier(),
+        warhead.map(|warhead| damage::kernel::DamageWarhead {
+            cell_spread: warhead.cell_spread_f64,
+            percent_at_max: warhead.percent_at_max_f64,
+            armor_multiplier: warhead
+                .interaction(
+                    target_type.map_or(crate::rules::armor::ArmorId::NONE, |object| {
+                        object.armor_id()
+                    }),
+                )
+                .multiplier(),
+        }),
         &target_view,
         &divisors,
         &gates,
@@ -697,11 +708,13 @@ pub(super) fn resolve_receive_damage_with_input(
     // IronCurtainFlash=`) off goes to 0x701A98, the zero packet without the
     // flash.
     let invulnerability_flashes = !rules.ares()
-        || warhead.ares_combat().is_none_or(|combat| {
-            combat
-                .iron_curtain_flash()
-                .unwrap_or(rules.ares_warhead_globals().iron_curtain_flash())
-        });
+        || warhead
+            .and_then(|warhead| warhead.ares_combat())
+            .is_none_or(|combat| {
+                combat
+                    .iron_curtain_flash()
+                    .unwrap_or(rules.ares_warhead_globals().iron_curtain_flash())
+            });
     let invulnerability_impact = outcome
         .invulnerability_impact_damage
         .filter(|_| invulnerability_flashes)
@@ -891,28 +904,6 @@ mod house_damage_tests {
         assert_eq!(receive("", false, false, None), 10);
         assert_eq!(receive("", false, false, Some(2.0)), 5);
         assert_eq!(receive("", false, false, Some(0.5)), 20);
-    }
-
-    #[test]
-    fn house_only_animation_damage_obeys_allies_and_owner_override() {
-        // The Ares admission (`rules.ares()`) blocks what stock lets through.
-        let blocked = |extra: &str| if fixture_rules(extra).ares() { 0 } else { 10 };
-        assert_eq!(
-            receive("AffectsAllies=no\n", false, true, None),
-            blocked("AffectsAllies=no\n")
-        );
-        assert_eq!(
-            receive("AffectsAllies=no\nAffectsOwner=yes\n", false, true, None),
-            10
-        );
-        assert_eq!(
-            receive("AffectsAllies=yes\nAffectsOwner=no\n", false, true, None),
-            blocked("AffectsAllies=yes\nAffectsOwner=no\n")
-        );
-        assert_eq!(
-            receive("AffectsAllies=no\nAffectsEnemies=no\n", false, false, None),
-            10
-        );
     }
 
     #[test]

@@ -58,8 +58,9 @@ directories (docs/spawn.md). Nothing here is used by ordinary play.
   ACT seconds into the match (source 1; the others ACT+BOUND). Logs:
   `OUT/pN/browser.log` (console), `OUT/pN/events.jsonl` (lifecycle events,
   whose `match-ended` carries `network_quality`), `OUT/gateway.log`. Exit
-  status 0 means every page ended its match and exited. A `--threads`
-  package is served cross-origin isolated and starts its worker pool;
+  status 0 means every page ended its match and exited. Pages are served
+  cross-origin isolated, since the engine reads the retail files through
+  shared memory; a `--threads` package also starts its worker pool;
   `SIM_THREAD=1|always`, or one value per source (`always,0`), turns on its
   pages' simulation worker (`set_simulation_thread`, docs/sim-thread.md
   "The browser"); it is off by default.
@@ -100,6 +101,16 @@ by every `-SPAWN` launch, one human against computer houses included
   whichever thread ran it), the counts `pictures`, `ticks` and `lent_ticks`
   (ticks run on the simulation thread), and the frames it spans
   (`first_frame`, `last_frame`).
+  It also reports `present_p99_ms` between battlefield hand-offs
+  and `intermediate_pictures` showing interpolated unit movement. The latter includes
+  `jumpjet_pictures` and `fly_pictures` for voxel aircraft or vehicles, and
+  `infantry_pictures` for hand-offs with a submitted infantry sprite origin strictly
+  between its endpoints. The same positional test counts `ship_pictures`,
+  `hover_pictures` and `shp_drive_pictures` for vessels, hover units and
+  SHP Drive vehicles. At native zoom those origins are whole pixels. `fewest_mobile` gives the lowest live mobile population
+  sampled every 100 logic frames. `buffered_voxels` counts unkeyed stable body draws
+  that use the native shared voxel depth. `atlas` reuses an existing colour
+  image, `gpu` paints the accepted stores, and `cpu` uses the software raster.
 
 The test hook `VERA20K_SPAWN_LEAVE_AFTER_SECONDS=N` presses the abort box's
 Leave N seconds after the match appears. It is read only by external
@@ -140,7 +151,10 @@ A launcher can copy `version`, `rules_digest` and `map.source_sha256` into
 index) and `selectable` (the menu offers it), so a launcher can offer a mod's
 countries as the game does.
 `rules_digest` is Battle's. A network launch plays each player's own Terrain Deformation
-and Superweapon Limit, which the digest covers, and never the Building Production Queue. Without these keys, players whose
+and Superweapon Limit, which the digest covers, and never the Building Production Queue. A
+one-human launch plays all of the player's Options: with the Building Production Queue or
+Original AI ([VERA AI](../../docs/vera-ai.md)) on, which the digest leaves out, its
+`ExpectedRulesDigest` refuses the launch. Without these keys, players whose
 builds or rules differ still never play together: a relay launch ends at its start
 with `agreement_mismatch`, a direct one as the launcher notes below say.
 `[Settings] Ares=Auto|On|Off` replaces the player's [Ares setting](../../docs/ares.md#the-ares-setting)

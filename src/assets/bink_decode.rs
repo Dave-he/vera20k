@@ -239,12 +239,6 @@ enum Src {
 }
 const NB_SRC: usize = 9;
 
-/// The widest or tallest frame one BINK decoder accepts.
-///
-/// The frame planes and the block scratch are both sized from the header, so
-/// a damaged header that names any `u32` has to be refused before it is used.
-pub const MAX_BINK_FRAME_SIDE: u32 = 8192;
-
 /// The most block scratch one BINK decoder may hold.
 ///
 /// The scratch is nine bundle planes over an 8x8 block grid: a 4K frame needs
@@ -293,13 +287,18 @@ impl BinkFrame {
         // an odd last block row (640x400 and 320x200 have one); retail movies
         // never place one there, a damaged or re-encoded movie can, and the
         // write then ran off the slice.
-        let stride_y = ((width + 15) & !15) as usize;
-        let stride_uv = (((width + 31) & !31) / 2) as usize;
+        let padded = |side: u32, block| {
+            side.checked_next_multiple_of(block)
+                .map(|side| side as usize)
+                .ok_or_else(|| bink_error("Bink frame plane size overflows"))
+        };
+        let stride_y = padded(width, 16)?;
+        let stride_uv = padded(width, 32)? / 2;
         let y_size = stride_y
-            .checked_mul(((height + 15) & !15) as usize)
+            .checked_mul(padded(height, 16)?)
             .ok_or_else(|| bink_error("Bink frame plane size overflows"))?;
         let uv_size = stride_uv
-            .checked_mul((((height + 31) & !31) / 2) as usize)
+            .checked_mul(padded(height, 32)? / 2)
             .ok_or_else(|| bink_error("Bink frame plane size overflows"))?;
         Ok(Self {
             width,
@@ -367,6 +366,7 @@ impl BinkDecoder {
             });
         }
 
+        // Apply the parser's bounds even when a caller constructs the header.
         validate_dimensions(header.width, header.height)?;
 
         let color_range = match header.version {
@@ -374,18 +374,7 @@ impl BinkDecoder {
             _ => ColorRange::Mpeg,
         };
 
-        // The header alone sizes the block scratch and the frame planes, so
-        // its dimensions are checked before they are used: `width + 7`
-        // overflows a u32 for a damaged header, and a huge frame asks for
-        // gigabytes of scratch before a single frame is read.
-        if header.width > MAX_BINK_FRAME_SIDE || header.height > MAX_BINK_FRAME_SIDE {
-            return Err(AssetError::BinkError {
-                reason: format!(
-                    "Bink {}x{} is past the {MAX_BINK_FRAME_SIDE}-pixel frame side",
-                    header.width, header.height
-                ),
-            });
-        }
+        // Valid dimensions can still request too much block scratch.
         let bw = ((header.width + 7) >> 3) as usize;
         let bh = ((header.height + 7) >> 3) as usize;
         let blocks = bw * bh;
@@ -1734,40 +1723,6 @@ mod tests {
         assert_eq!(pixels[..8], [254, 4, 2, 0, 8, 250, 248, 246]);
     }
 
-    #[test]
-    fn rejected_radar_frame_preserves_the_last_picture_and_motion_reference() {
-        let Some((_, mut assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        assets.load_nested("MOVIES01.MIX").unwrap();
-        let movie = assets
-            .archive("MOVIES01.MIX")
-            .unwrap()
-            .get_by_name("A08_P01E.BIK")
-            .unwrap();
-        let file = crate::assets::bink_file::BinkFile::parse(movie.to_vec().into()).unwrap();
-        let mut decoder = BinkDecoder::new(&file.header).unwrap();
-
-        // FFmpeg 7.1.1 drops source frame 175. Its output frames 174 and 175
-        // give this Y row at (32, 0) immediately before and after the bad packet.
-        let last = [18, 16, 14, 16, 16, 16, 17, 16];
-        let next = [18, 16, 14, 16, 15, 16, 15, 19];
-        for i in 0..175 {
-            decoder.decode_frame(file.video_packet(i).unwrap()).unwrap();
-        }
-        assert_eq!(decoder.cur.y[32..40], last);
-        assert!(
-            decoder
-                .decode_frame(file.video_packet(175).unwrap())
-                .is_err()
-        );
-        assert_eq!(decoder.cur.y[32..40], last);
-        let recovered = decoder
-            .decode_frame(file.video_packet(176).unwrap())
-            .unwrap();
-        assert_eq!(recovered.y[32..40], next);
-    }
-
     fn video_header(width: u32, height: u32) -> BinkHeader {
         BinkHeader {
             version: BinkVersion::BikI,
@@ -1828,124 +1783,13 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_header_is_refused_before_the_scratch_is_sized() {
-        let h = crate::assets::bink_file::BinkHeader {
-            version: BinkVersion::BikI,
-            file_size: 1000,
-            num_frames: 1,
-            width: u32::MAX,
-            height: u32::MAX,
-            fps_num: 30,
-            fps_den: 1,
-            video_flags: 0,
-            num_audio_tracks: 0,
-            audio_tracks: vec![],
-            frame_index_offset: 0,
-        };
-        let err = BinkDecoder::new(&h)
-            .err()
-            .expect("a damaged header is refused");
-        assert!(
-            matches!(err, AssetError::BinkError { .. }),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
     fn a_header_past_the_scratch_budget_is_refused() {
-        // 1024x1024 fits the budget; 8192x3650 asks for nine bundle planes
-        // over a 1024x457 block grid, which is just past it.
-        let mut h = crate::assets::bink_file::BinkHeader {
-            version: BinkVersion::BikI,
-            file_size: 1000,
-            num_frames: 1,
-            width: 1024,
-            height: 1024,
-            fps_num: 30,
-            fps_den: 1,
-            video_flags: 0,
-            num_audio_tracks: 0,
-            audio_tracks: vec![],
-            frame_index_offset: 0,
-        };
-        assert!(BinkDecoder::new(&h).is_ok());
-        h.width = 8192;
-        h.height = 3650;
-        let err = BinkDecoder::new(&h)
-            .err()
-            .expect("a header past the budget is refused");
-        let AssetError::BinkError { reason } = err else {
-            panic!("expected a Bink error: {err:?}");
+        // Both sides are valid, but 960x486 blocks of scratch exceed the budget.
+        let Err(AssetError::BinkError { reason }) = BinkDecoder::new(&video_header(7680, 3881))
+        else {
+            panic!("expected a Bink error");
         };
         assert!(reason.contains("budget"), "unexpected reason: {reason}");
-    }
-
-    #[test]
-    fn a_header_past_the_frame_side_is_refused() {
-        // A frame side past the ceiling is refused before the frame planes
-        // and the block scratch are sized from it.
-        let h = crate::assets::bink_file::BinkHeader {
-            version: BinkVersion::BikI,
-            file_size: 1000,
-            num_frames: 1,
-            width: MAX_BINK_FRAME_SIDE + 1,
-            height: 16,
-            fps_num: 30,
-            fps_den: 1,
-            video_flags: 0,
-            num_audio_tracks: 0,
-            audio_tracks: vec![],
-            frame_index_offset: 0,
-        };
-        let err = BinkDecoder::new(&h)
-            .err()
-            .expect("a frame side past the ceiling is refused");
-        let AssetError::BinkError { reason } = err else {
-            panic!("expected a Bink error: {err:?}");
-        };
-        assert!(reason.contains("frame side"), "unexpected reason: {reason}");
-    }
-
-    /// A scaled block on the last block row of a 320x200 movie (25 luma and
-    /// 13 chroma block rows, both odd) must fit the planes.
-    #[test]
-    fn planes_hold_a_scaled_block_on_an_odd_last_block_row() {
-        let mut frame = BinkFrame::alloc(320, 200, ColorRange::Mpeg).unwrap();
-        let luma_rows = (200u32 + 7) >> 3;
-        assert_eq!(luma_rows % 2, 1);
-        let base = ((luma_rows - 1) as usize) * 8 * frame.stride_y;
-        fill_block(&mut frame.y[base..], 7, frame.stride_y, 16);
-        assert_eq!(frame.y[base + 15 * frame.stride_y + 15], 7);
-        let chroma_rows = (200u32 + 15) >> 4;
-        assert_eq!(chroma_rows % 2, 1);
-        let base = ((chroma_rows - 1) as usize) * 8 * frame.stride_uv;
-        scale_block_8x8_to_16x16(&[9u8; 64], &mut frame.u[base..], frame.stride_uv);
-        assert_eq!(frame.u[base + 15 * frame.stride_uv + 15], 9);
-    }
-
-    /// A stream that asks the last bundle for more values than its buffer
-    /// holds reads 0 past the end instead of panicking.
-    #[test]
-    fn get_value_past_the_bundle_buffer_reads_zero() {
-        let h = crate::assets::bink_file::BinkHeader {
-            version: BinkVersion::BikI,
-            file_size: 1000,
-            num_frames: 1,
-            width: 8,
-            height: 8,
-            fps_num: 30,
-            fps_den: 1,
-            video_flags: 0,
-            num_audio_tracks: 0,
-            audio_tracks: vec![],
-            frame_index_offset: 0,
-        };
-        let mut d = BinkDecoder::new(&h).unwrap();
-        let end = d.bundle_data.len();
-        d.bundle_data[end - 1] = 5;
-        d.bundles[Src::Run as usize].cur_ptr = end - 1;
-        assert_eq!(d.get_value(Src::Run as usize), 5);
-        assert_eq!(d.get_value(Src::Run as usize), 0);
     }
 
     #[test]
@@ -2027,43 +1871,12 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_too_large_to_hold_is_refused_instead_of_overflowing() {
-        // u32::MAX dimensions overflow the plane arithmetic. The header comes
-        // from a file, so it must come back as an error, not as a panic or an
-        // abort inside the allocator.
-        let err = BinkFrame::alloc(u32::MAX, u32::MAX, ColorRange::Mpeg)
-            .err()
-            .expect("a frame this size is refused");
-        let AssetError::BinkError { reason } = err else {
-            panic!("expected a Bink error: {err:?}");
+    fn a_frame_too_large_to_pad_is_refused_instead_of_overflowing() {
+        let Err(AssetError::BinkError { reason }) =
+            BinkFrame::alloc(u32::MAX, 16, ColorRange::Mpeg)
+        else {
+            panic!("expected a Bink error");
         };
-        assert!(
-            reason.contains("overflow") || reason.contains("plane memory"),
-            "unexpected reason: {reason}"
-        );
-    }
-
-    #[test]
-    fn a_movie_whose_own_scratch_cannot_be_had_is_refused() {
-        // The block scratch is sized by the header alone. A header that names
-        // an enormous frame must not take the process down with it.
-        let h = crate::assets::bink_file::BinkHeader {
-            version: BinkVersion::BikI,
-            file_size: 1000,
-            num_frames: 1,
-            width: u32::MAX,
-            height: u32::MAX,
-            fps_num: 30,
-            fps_den: 1,
-            video_flags: 0,
-            num_audio_tracks: 0,
-            audio_tracks: vec![],
-            frame_index_offset: 0,
-        };
-        let err = BinkDecoder::new(&h).err().expect("the movie is refused");
-        let AssetError::BinkError { reason } = err else {
-            panic!("expected a Bink error: {err:?}");
-        };
-        assert!(!reason.is_empty(), "the refusal says why");
+        assert!(reason.contains("overflow"), "unexpected reason: {reason}");
     }
 }

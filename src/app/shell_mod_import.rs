@@ -12,13 +12,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+use crate::app::frontend::movies_page::MoviesPage;
+use crate::app::frontend::shell_art::ShellArt;
 use crate::app::frontend::state::ShellMessageBoxPurpose;
 use crate::app::mod_import_picker;
 use crate::i18n::{tr, tr_fill};
 use crate::ui::shell::descriptor::DialogResourceId;
 use crate::ui::shell::geom::{RectPx, ShellScale};
 use crate::ui::shell::modal::{BoxParts, Footer, ShellBox, control};
-use crate::util::mod_package::{ModImport, PreparedModImport};
+use crate::util::mod_package::{ModImport, PreparedModAppend, PreparedModImport};
 use crate::util::time::{Duration, Instant};
 use vera20k_gui::shell::list::ROW_HEIGHT;
 use vera20k_gui::{NodeId, NodeKind, Prop, Value};
@@ -31,14 +33,14 @@ use crate::app::frontend::state::FrontendState;
 use crate::app::frontend::state::ShellMessageBox;
 use crate::app::input::state::MatchInputState;
 use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
+use crate::app::saved_games_page::SavedGamesPage;
+use crate::app::strings::Strings;
 use crate::render::bit_font::BitFont;
 use crate::render::gpu::GpuContext;
 use crate::ui::shell::controller::DialogController;
-use winit::window::Window;
 
 #[derive(Debug)]
 pub(crate) enum Dialog {
@@ -60,6 +62,8 @@ pub(crate) struct Selection {
     top: usize,
     can_browse: bool,
     choosing_kind: bool,
+    /// The selected installed mod when adding parts.
+    append: Option<String>,
     error: Option<String>,
 }
 
@@ -90,6 +94,7 @@ impl Selection {
             top: 0,
             can_browse: mod_import_picker::available(),
             choosing_kind: false,
+            append: None,
             error: None,
         }
     }
@@ -194,6 +199,14 @@ impl Selection {
             "VERA:Cancel"
         });
         let title = self.error.clone().unwrap_or_else(|| {
+            if let Some(mod_name) = self.append.as_deref() {
+                if self.previewing() {
+                    return tr_fill("VERA:ModAppendPrompt", &[("mod", &mod_name)]);
+                }
+                if self.can_browse {
+                    return tr_fill("VERA:ModAppendChoose", &[("mod", &mod_name)]);
+                }
+            }
             tr(if self.previewing() {
                 "VERA:ModImportOrder"
             } else if self.can_browse {
@@ -208,6 +221,8 @@ impl Selection {
                 tr("VERA:ModImportFolders"),
                 cancel,
             )
+        } else if self.previewing() && self.append.is_some() {
+            (tr("VERA:ModAppend"), String::new(), cancel)
         } else if self.previewing() {
             (tr("VERA:ModImportPlay"), tr("VERA:ModImportOnly"), cancel)
         } else if self.can_browse {
@@ -236,7 +251,14 @@ impl Selection {
     }
 }
 
-/// `shell_box` in Add Mod's arrangement, with room for the parts `list`.
+/// Add Mod's box arrangement for a box outside the picker (the Mods page's
+/// New-or-append question), so both share one layout: three buttons on the
+/// footer row, the same body area.
+pub(super) fn choice_box(shell_box: ShellBox) -> ShellBox {
+    import_box(shell_box, false)
+}
+
+/// Add Mod's footer, with room for the parts list when shown.
 fn import_box(shell_box: ShellBox, list: bool) -> ShellBox {
     shell_box.footer(Footer {
         list,
@@ -254,7 +276,16 @@ pub(crate) fn is_preview_button(id: u16) -> bool {
 pub(crate) struct Preparation {
     play: bool,
     stop: Arc<AtomicBool>,
-    result: Receiver<anyhow::Result<PreparedModImport>>,
+    result: Receiver<anyhow::Result<Prepared>>,
+}
+
+#[derive(Debug)]
+enum Prepared {
+    New(PreparedModImport),
+    Append {
+        folder: String,
+        files: PreparedModAppend,
+    },
 }
 
 impl Drop for Preparation {
@@ -338,23 +369,31 @@ fn list_node(controller: &DialogController, dialog: DialogResourceId) -> Option<
 pub(crate) const LIST_ID: i32 = 0x1_0002;
 
 /// The open preview's parts list node, if built.
-pub(crate) fn node(gpu: &GpuContext, frontend: &FrontendState) -> Option<NodeId> {
+pub(crate) fn node(
+    gpu: &GpuContext,
+    frontend: &FrontendState,
+    dialogs: &DialogController,
+) -> Option<NodeId> {
     let (_, _, dialog) = preview_box(gpu, frontend)?;
-    list_node(&frontend.shell_controller, dialog)
+    list_node(dialogs, dialog)
 }
 
 /// Builds the preview's parts list in its box once, after the box's
 /// buttons (its id counts as built), from the selection's rows, selected
 /// row and top, the selected row in view; keeps it on its rect and its
 /// rows' text cut to the row.
-pub(crate) fn sync(renderer: &RendererState, frontend: &mut FrontendState) -> Option<NodeId> {
+pub(crate) fn sync(
+    renderer: &RendererState,
+    frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
+) -> Option<NodeId> {
     let (selection, layout, dialog) = preview_box(&renderer.gpu, frontend)?;
     let rect = list_rect(&layout);
     let (rows, selected, top) = (selection.rows.len(), selection.selected, selection.top);
     let scale = layout.scale;
-    let built = list_node(&frontend.shell_controller, dialog);
+    let built = list_node(dialogs, dialog);
     let shell_box = &frontend.shell_message_box.as_ref()?.shell_box;
-    let controller = &mut frontend.shell_controller;
+    let controller = &mut *dialogs;
     // The list's metrics follow the box's scale, as its paint does.
     controller.set_scale_in(dialog, scale);
     let root = controller.root_in(dialog)?;
@@ -382,7 +421,14 @@ pub(crate) fn sync(renderer: &RendererState, frontend: &mut FrontendState) -> Op
     };
     let _ = gui.set(node, Prop::Rect, Value::Rect(rect));
     let width = row_text_width(gui, node, scale);
-    list_rows(&renderer.bit_font, frontend, node, width, built.is_none());
+    list_rows(
+        &renderer.bit_font,
+        frontend,
+        dialogs,
+        node,
+        width,
+        built.is_none(),
+    );
     Some(node)
 }
 
@@ -408,6 +454,7 @@ fn row_text_width(gui: &vera20k_gui::Gui, node: NodeId, scale: ShellScale) -> u3
 fn list_rows(
     bit_font: &BitFont,
     frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
     node: NodeId,
     width: u32,
     new: bool,
@@ -429,14 +476,18 @@ fn list_rows(
     let items = (selection.rows.iter())
         .map(|name| font.truncate_to_width(name, width).into_owned())
         .collect();
-    let gui = frontend.shell_controller.gui_mut();
+    let gui = dialogs.gui_mut();
     let _ = gui.set(node, Prop::Items, Value::Items(items));
 }
 
 /// The selection's own change of its rows or selected row: the list takes
 /// them and shows the selected row.
-fn push_selection(renderer: &RendererState, frontend: &mut FrontendState) {
-    let Some(node) = sync(renderer, frontend) else {
+fn push_selection(
+    renderer: &RendererState,
+    frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
+) {
+    let Some(node) = sync(renderer, frontend, dialogs) else {
         return;
     };
     let Some(selection) = preview(frontend.shell_message_box.as_ref()) else {
@@ -444,23 +495,26 @@ fn push_selection(renderer: &RendererState, frontend: &mut FrontendState) {
     };
     let int = |v: usize| Value::Int(i32::try_from(v).unwrap_or(i32::MAX));
     let selected = selection.selected;
-    let gui = frontend.shell_controller.gui_mut();
+    let gui = dialogs.gui_mut();
     let _ = gui.set(node, Prop::Selected, selected.map_or(Value::Int(-1), int));
     if let Some(row) = selected {
         let _ = gui.ensure_row_visible(node, row);
     }
-    follow_list(&renderer.gpu, frontend);
+    follow_list(&renderer.gpu, frontend, dialogs);
 }
 
 /// After an input on the open preview: the selection keeps the list's
 /// selected row and top, and the reorder buttons grey where they have
 /// nothing to move.
-pub(crate) fn follow_list(gpu: &GpuContext, frontend: &mut FrontendState) {
+pub(crate) fn follow_list(
+    gpu: &GpuContext,
+    frontend: &mut FrontendState,
+    dialogs: &DialogController,
+) {
     let Some((_, _, dialog)) = preview_box(gpu, frontend) else {
         return;
     };
-    let view = list_node(&frontend.shell_controller, dialog)
-        .and_then(|node| frontend.shell_controller.gui().list_view(node));
+    let view = list_node(dialogs, dialog).and_then(|node| dialogs.gui().list_view(node));
     let Some(message) = frontend.shell_message_box.as_mut() else {
         return;
     };
@@ -487,9 +541,10 @@ pub(crate) fn follow_list(gpu: &GpuContext, frontend: &mut FrontendState) {
 pub(super) fn pointer_button(
     renderer: &RendererState,
     frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
     _pressed: bool,
 ) -> bool {
-    sync(renderer, frontend);
+    sync(renderer, frontend, dialogs);
     false
 }
 
@@ -497,12 +552,13 @@ pub(super) fn pointer_button(
 pub(super) fn cursor_moved(
     renderer: &RendererState,
     frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
     input: &MatchInputState,
 ) {
-    let Some(node) = sync(renderer, frontend) else {
+    let Some(node) = sync(renderer, frontend, dialogs) else {
         return;
     };
-    let controller = &frontend.shell_controller;
+    let controller = &*dialogs;
     if controller
         .top_id()
         .and_then(|top| controller.pressed_node_in(top))
@@ -511,43 +567,43 @@ pub(super) fn cursor_moved(
         return;
     }
     let (x, y) = input.cursor_px();
-    let controller = &mut frontend.shell_controller;
+    let controller = &mut *dialogs;
     controller.on_pointer_move(x, y);
     controller.drain_events();
-    follow_list(&renderer.gpu, frontend);
+    follow_list(&renderer.gpu, frontend, dialogs);
 }
 
 /// Three rows a wheel notch.
 pub(super) fn wheel(
-    window: &Window,
+    window: &crate::app::state::PlatformWindow,
     renderer: &RendererState,
     frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
     lines: f32,
 ) {
-    let Some(node) = sync(renderer, frontend) else {
+    let Some(node) = sync(renderer, frontend, dialogs) else {
         return;
     };
-    let controller = &mut frontend.shell_controller;
+    let controller = &mut *dialogs;
     let now = controller.now();
     let gui = controller.gui_mut();
     let _ = gui.set(node, Prop::WheelStep, Value::Int(1));
     gui.wheel_list(node, (lines * 3.0) as i32, now);
     gui.drain_events();
-    follow_list(&renderer.gpu, frontend);
+    follow_list(&renderer.gpu, frontend, dialogs);
     window.request_redraw();
 }
 
 /// A held arrow's repeat; the deadline of the next one.
 fn poll_scroll(
-    window: &Window,
+    window: &crate::app::state::PlatformWindow,
     renderer: &RendererState,
     frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
 ) -> Option<Instant> {
-    sync(renderer, frontend)?;
-    let next = frontend
-        .shell_controller
-        .poll_then(|| window.request_redraw());
-    follow_list(&renderer.gpu, frontend);
+    sync(renderer, frontend, dialogs)?;
+    let next = dialogs.poll_then(|| window.request_redraw());
+    follow_list(&renderer.gpu, frontend, dialogs);
     next
 }
 
@@ -564,19 +620,51 @@ pub(super) fn enter(message_box: Option<&ShellMessageBox>) -> Option<bool> {
 
 impl App {
     pub(super) fn open_add_mod(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
     ) {
         Self::show_import_selection(
             window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             Selection::new(),
+        );
+    }
+
+    /// Add parts to an installed mod's folder: the Mods page's Add Mod asks
+    /// first when a mod is selected, since a file manager cannot extend a mod
+    /// inside the app's own storage on Android and a desktop mod's folder is
+    /// the same operation.
+    pub(super) fn open_append_import(
+        window: &crate::app::state::PlatformWindow,
+        renderer: &RendererState,
+        shell_art: &mut ShellArt,
+        frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
+        process_assets: &ProcessAssets,
+        options_profile: &RetailOptionsProfile,
+        folder: String,
+    ) {
+        let mut selection = Selection::new();
+        selection.append = Some(folder);
+        Self::show_import_selection(
+            window,
+            renderer,
+            shell_art,
+            frontend,
+            dialogs,
+            process_assets,
+            options_profile,
+            selection,
         );
     }
 
@@ -585,9 +673,11 @@ impl App {
     /// that arrives after Add Mod closed is deleted.
     #[cfg(target_os = "android")]
     fn drain_picked_part(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
     ) {
@@ -615,11 +705,13 @@ impl App {
         selection.add(vec![path]);
         // The old box's tree has no More/Up/Down button nodes: drop its dialog
         // so the box built below makes a fresh one with them.
-        Self::close_shell_message_box_from_controller(frontend);
+        Self::close_shell_message_box_from_controller(frontend, dialogs);
         Self::show_import_selection(
             window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             selection,
@@ -627,9 +719,11 @@ impl App {
     }
 
     fn show_import_selection(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
         selection: Selection,
@@ -638,34 +732,40 @@ impl App {
         Self::show_import_box(
             window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             shell_box,
             Dialog::Select(selection),
         );
         // A new box's list shows the selected row.
-        sync(renderer, frontend);
+        sync(renderer, frontend, dialogs);
     }
 
     /// `shell_box` for `dialog`, in place of any box already open.
     fn show_import_box(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
         shell_box: ShellBox,
         dialog: Dialog,
     ) {
         if frontend.shell_message_box.is_some() {
-            Self::close_shell_message_box_from_controller(frontend);
+            Self::close_shell_message_box_from_controller(frontend, dialogs);
         }
         let purpose = ShellMessageBoxPurpose::ModImport(Box::new(dialog));
         Self::open_shell_message_box(
             window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             shell_box,
@@ -674,14 +774,16 @@ impl App {
     }
 
     pub(super) fn mod_import_drop(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
         path: PathBuf,
     ) {
-        follow_list(&renderer.gpu, frontend);
+        follow_list(&renderer.gpu, frontend, dialogs);
         let Some(message) = frontend.shell_message_box.as_mut() else {
             return;
         };
@@ -699,19 +801,21 @@ impl App {
         // Other buttons make another box; the same ones keep it, and its list.
         if ids(&shell_box) == ids(&message.shell_box) {
             message.shell_box = shell_box;
-            push_selection(renderer, frontend);
+            push_selection(renderer, frontend, dialogs);
         } else if let Some(message) = frontend.shell_message_box.take() {
-            Self::close_shell_message_box_from_controller(frontend);
+            Self::close_shell_message_box_from_controller(frontend, dialogs);
             Self::open_shell_message_box(
                 window,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
                 options_profile,
                 shell_box,
                 message.purpose,
             );
-            sync(renderer, frontend);
+            sync(renderer, frontend, dialogs);
         }
         window.request_redraw();
     }
@@ -719,18 +823,20 @@ impl App {
     pub(super) fn activate_mod_import_button(
         platform: &mut PlatformState,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
         id: u16,
     ) {
-        follow_list(&renderer.gpu, frontend);
+        follow_list(&renderer.gpu, frontend, dialogs);
         let Some(selection) = preview_mut(&mut frontend.shell_message_box) else {
             return;
         };
         if id != ADD_MORE {
             if selection.move_selected(id) {
-                push_selection(renderer, frontend);
+                push_selection(renderer, frontend, dialogs);
                 platform.window.request_redraw();
             }
             return;
@@ -744,12 +850,14 @@ impl App {
         let Dialog::Select(mut selection) = *dialog else {
             return;
         };
-        Self::close_shell_message_box_from_controller(frontend);
+        Self::close_shell_message_box_from_controller(frontend, dialogs);
         if cfg!(target_os = "macos") {
             Self::browse_mod_parts(
                 platform,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
                 options_profile,
                 selection,
@@ -760,7 +868,9 @@ impl App {
             Self::show_import_selection(
                 &platform.window,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
                 options_profile,
                 selection,
@@ -772,9 +882,13 @@ impl App {
     /// Escape), 2 the third.
     pub(super) fn answer_mod_import(
         platform: &mut PlatformState,
+        config: &crate::app::config::Config,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
+        strings: &Strings,
         options_profile: &RetailOptionsProfile,
         dialog: Dialog,
         answer: usize,
@@ -810,12 +924,17 @@ impl App {
             {
                 Self::prepare_mod_import(
                     platform,
+                    config,
                     renderer,
+                    shell_art,
                     frontend,
+                    dialogs,
                     process_assets,
+                    strings,
                     options_profile,
                     plan,
                     action == 0,
+                    selection.append.clone(),
                 );
             }
             return;
@@ -824,7 +943,9 @@ impl App {
             0 if selection.can_browse => Self::browse_mod_parts(
                 platform,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
                 options_profile,
                 selection,
@@ -832,15 +953,21 @@ impl App {
             ),
             0 => Self::open_mods_folder(
                 platform,
+                config,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
+                strings,
                 options_profile,
             ),
             2 if selection.choosing_kind() => Self::browse_mod_parts(
                 platform,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
                 options_profile,
                 selection,
@@ -851,7 +978,9 @@ impl App {
                 Self::show_import_selection(
                     &platform.window,
                     renderer,
+                    shell_art,
                     frontend,
+                    dialogs,
                     process_assets,
                     options_profile,
                     selection,
@@ -864,14 +993,16 @@ impl App {
     fn browse_mod_parts(
         platform: &mut PlatformState,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
         options_profile: &RetailOptionsProfile,
         mut selection: Selection,
         folders: bool,
     ) {
         crate::app::input::hardware_cursor::give_back_arrow(platform);
-        crate::app::input::cursor::release_cursor_confinement(platform);
+        platform.release_cursor_confinement();
         // Android picks through the system file manager, which answers later:
         // the part joins the selection in `drain_picked_part`.
         #[cfg(target_os = "android")]
@@ -909,7 +1040,9 @@ impl App {
         Self::show_import_selection(
             &platform.window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             selection,
@@ -918,35 +1051,55 @@ impl App {
 
     fn prepare_mod_import(
         platform: &PlatformState,
+        config: &crate::app::config::Config,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
+        strings: &Strings,
         options_profile: &RetailOptionsProfile,
         plan: ModImport,
         play: bool,
+        append: Option<String>,
     ) {
-        let Some(config) = platform.game_config.as_ref() else {
+        let Some(config) = config.game_config() else {
             Self::mod_import_failed(
                 &platform.window,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
+                strings,
                 options_profile,
                 anyhow::anyhow!("The game settings could not be read"),
             );
             return;
         };
         let mods = config.paths.mods_dir();
-        let title = tr_fill("VERA:ModImportWorking", &[("mod", &plan.name())]);
+        let title = match append.as_deref() {
+            Some(mod_name) => tr_fill("VERA:ModAppendPrompt", &[("mod", &mod_name)]),
+            None => tr_fill("VERA:ModImportWorking", &[("mod", &plan.name())]),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let Some(result) = crate::app::worker::spawn("mod-import", stop.clone(), move |stop| {
-            Ok(plan.prepare(&mods, stop)?)
+            Ok(match append {
+                Some(folder) => Prepared::Append {
+                    files: plan.prepare_append(&mods, &folder, stop)?,
+                    folder,
+                },
+                None => Prepared::New(plan.prepare(&mods, stop)?),
+            })
         }) else {
             Self::mod_import_failed(
                 &platform.window,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
+                strings,
                 options_profile,
                 anyhow::anyhow!("The import worker could not start"),
             );
@@ -956,7 +1109,9 @@ impl App {
         Self::show_import_box(
             &platform.window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             import_box(shell_box, false),
@@ -966,21 +1121,31 @@ impl App {
 
     pub(super) fn poll_mod_import(
         platform: &PlatformState,
+        config: &crate::app::config::Config,
         renderer: &RendererState,
         diag: &DiagnosticsState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        movies: &MoviesPage,
+        dialogs: &mut DialogController,
         match_state: &mut MatchState,
+        shell_rules: &crate::app::shell_rules::ShellRules,
         process_assets: &ProcessAssets,
+        strings: &Strings,
         audio: &mut AppAudioRuntime,
-        persistence: &PersistenceState,
+        settings: &RetailOptionsProfile,
+        saved_games: &SavedGamesPage,
+        exit: &mut crate::app::process_exit::ProcessExit,
     ) -> Option<Instant> {
         #[cfg(target_os = "android")]
         Self::drain_picked_part(
             &platform.window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
-            &persistence.options_profile,
+            settings,
         );
         let ShellMessageBoxPurpose::ModImport(dialog) =
             &frontend.shell_message_box.as_ref()?.purpose
@@ -988,7 +1153,7 @@ impl App {
             return None;
         };
         let Dialog::Preparing(preparation) = dialog.as_ref() else {
-            let next = poll_scroll(&platform.window, renderer, frontend);
+            let next = poll_scroll(&platform.window, renderer, frontend, dialogs);
             // Android: the system file manager's copy lands with no event of
             // its own, so the box looks for it a few times a second.
             #[cfg(target_os = "android")]
@@ -1001,30 +1166,68 @@ impl App {
             Ok(result) => result,
         };
         let play = preparation.play;
-        Self::close_shell_message_box_from_controller(frontend);
+        Self::close_shell_message_box_from_controller(frontend, dialogs);
         // Android: the picked copies are installed or failed; either way they
         // are done with.
         #[cfg(target_os = "android")]
         crate::util::mod_actions::clear_picked();
-        match result.and_then(|prepared| Ok(prepared.install()?)) {
-            Ok(folder) => Self::mod_imported(
+        match result.and_then(|prepared| match prepared {
+            Prepared::New(files) => Ok((files.install()?, None)),
+            Prepared::Append { folder, files } => Ok((folder, Some(files.publish()?))),
+        }) {
+            Ok((folder, Some(count))) => {
+                Self::select_installed_mod(
+                    config.game_config(),
+                    saved_games,
+                    frontend,
+                    movies,
+                    dialogs,
+                    &folder,
+                );
+                Self::mod_import_notice(
+                    &platform.window,
+                    renderer,
+                    shell_art,
+                    frontend,
+                    dialogs,
+                    process_assets,
+                    strings,
+                    settings,
+                    tr_fill(
+                        "VERA:ModAppended",
+                        &[("mod", &folder), ("count", &count.to_string())],
+                    ),
+                );
+            }
+            Ok((folder, None)) => Self::mod_imported(
                 platform,
+                config,
                 renderer,
                 diag,
+                shell_art,
                 frontend,
+                movies,
+                dialogs,
                 match_state,
+                shell_rules,
                 process_assets,
+                strings,
                 audio,
-                persistence,
+                settings,
+                saved_games,
+                exit,
                 folder,
                 play,
             ),
             Err(error) => Self::mod_import_failed(
                 &platform.window,
                 renderer,
+                shell_art,
                 frontend,
+                dialogs,
                 process_assets,
-                &persistence.options_profile,
+                strings,
+                settings,
                 error,
             ),
         }
@@ -1033,33 +1236,54 @@ impl App {
 
     fn mod_imported(
         platform: &PlatformState,
+        config: &crate::app::config::Config,
         renderer: &RendererState,
         diag: &DiagnosticsState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        movies: &MoviesPage,
+        dialogs: &mut DialogController,
         match_state: &mut MatchState,
+        shell_rules: &crate::app::shell_rules::ShellRules,
         process_assets: &ProcessAssets,
+        strings: &Strings,
         audio: &mut AppAudioRuntime,
-        persistence: &PersistenceState,
+        settings: &RetailOptionsProfile,
+        saved_games: &SavedGamesPage,
+        exit: &mut crate::app::process_exit::ProcessExit,
         folder: String,
         play: bool,
     ) {
         // Android: the folder gets the id a pinned shortcut finds it by.
         #[cfg(target_os = "android")]
-        if let Some(config) = platform.game_config.as_ref() {
+        if let Some(config) = config.game_config() {
             let _ = crate::app::mods::ensure_mod_id(&config.paths.mods_dir().join(&folder));
         }
-        Self::select_installed_mod(platform.game_config.as_ref(), frontend, &folder);
-        let selected = Self::mods_selected(&frontend.shell_controller);
+        Self::select_installed_mod(
+            config.game_config(),
+            saved_games,
+            frontend,
+            movies,
+            dialogs,
+            &folder,
+        );
+        let selected = Self::mods_selected(dialogs);
         if play && frontend.mods.switch_to(selected).is_some() {
             Self::answer_mod_restart(
                 platform,
+                config,
                 renderer,
                 diag,
+                shell_art,
                 frontend,
+                dialogs,
                 match_state,
+                shell_rules,
                 process_assets,
+                strings,
                 audio,
-                persistence,
+                settings,
+                exit,
                 Some(folder),
                 true,
             );
@@ -1083,18 +1307,24 @@ impl App {
         Self::mod_import_notice(
             &platform.window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
-            &persistence.options_profile,
+            strings,
+            settings,
             title,
         );
     }
 
     fn mod_import_failed(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
+        strings: &Strings,
         options_profile: &RetailOptionsProfile,
         error: anyhow::Error,
     ) {
@@ -1102,26 +1332,34 @@ impl App {
         Self::mod_import_notice(
             window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
+            strings,
             options_profile,
             tr_fill("VERA:ModImportFailed", &[("error", &error)]),
         );
     }
 
     fn mod_import_notice(
-        window: &Window,
+        window: &crate::app::state::PlatformWindow,
         renderer: &RendererState,
+        shell_art: &mut ShellArt,
         frontend: &mut FrontendState,
+        dialogs: &mut DialogController,
         process_assets: &ProcessAssets,
+        strings: &Strings,
         options_profile: &RetailOptionsProfile,
         title: String,
     ) {
-        let ok = process_assets.csf_label("TXT_OK", "OK");
+        let ok = strings.label("TXT_OK", "OK");
         Self::show_import_box(
             window,
             renderer,
+            shell_art,
             frontend,
+            dialogs,
             process_assets,
             options_profile,
             import_box(ShellBox::notice(title, ok), false),

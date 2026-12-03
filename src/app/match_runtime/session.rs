@@ -444,9 +444,17 @@ pub(crate) struct MatchSession {
     /// (`0x004C7F4F`) the event value. FF reads it at init and Resume;
     /// MaxAhead pacing is transport.
     latency_fudge: i32,
+    /// PregameSetup 0x005E74D4 writes process staging A8E960. Campaign map
+    /// reads and player saves change the live Scenario field independently.
+    staged_tiberium: crate::sim::scenario_session::TiberiumFlags,
     /// FF Resume's two event limiters (`0xA8EE40` latency, `0xA8EE30`
     /// speed): function statics that outlive every menu and match.
     pause_event_limiters: PauseEventLimiters,
+    /// Number of matches finished this session — the score screen's `Game: n`.
+    /// gamemd increments the same counter as it tears the scenario down.
+    finished_games: u32,
+    /// Process-lifetime monotonic identity source; zero is permanently reserved.
+    next_match_correlation: u64,
 }
 
 /// One native wall-clock countdown `{start, clock, duration}` in 16 ms
@@ -511,12 +519,40 @@ impl Default for MatchSession {
             multiplayer_settings_initialized: false,
             lobby_color_count: crate::skirmish_launch::HOUSE_COLOR_COUNT,
             latency_fudge: 0,
+            staged_tiberium: crate::sim::scenario_session::TiberiumFlags::COLD,
             pause_event_limiters: PauseEventLimiters::default(),
+            finished_games: 0,
+            next_match_correlation: 1,
         }
     }
 }
 
 impl MatchSession {
+    /// A match finished: count it for the score screen's `Game: n`.
+    pub(crate) fn finish_game(&mut self) {
+        self.finished_games = self.finished_games.saturating_add(1);
+    }
+
+    /// The score screen's `Game: n`: the matches finished this session.
+    pub(crate) fn finished_games(&self) -> u32 {
+        self.finished_games
+    }
+
+    /// The next match's process-lifetime identity
+    /// ([`crate::app::match_bootstrap::allocate_match_correlation`]).
+    pub(crate) fn next_match_correlation(
+        &mut self,
+    ) -> Result<
+        crate::app::match_bootstrap::MatchCorrelationId,
+        crate::app::match_bootstrap::MatchCorrelationError,
+    > {
+        crate::app::match_bootstrap::allocate_match_correlation(&mut self.next_match_correlation)
+    }
+
+    pub(crate) fn staged_tiberium(&self) -> crate::sim::scenario_session::TiberiumFlags {
+        self.staged_tiberium
+    }
+
     /// SessionClass__ReadMultiPlayerSettings 698161..6981DA consumes a Main
     /// RandomRanged(0,32768) before reading PortPool, even with an explicit
     /// PortPool key. Keep this shared stream effect at its process lifetime.

@@ -3,11 +3,14 @@
 
 use anyhow::Result;
 
-use crate::app::frontend::credits_roll::CreditsRollSession;
-use crate::app::frontend::fullscreen_movie::FullscreenMovie;
+use crate::app::frontend::fullscreen_movie::MoviePlayer;
+use crate::app::frontend::main_menu_shell_render as main_menu;
 use crate::app::frontend::menu_page_render::{
     FamilyFrame, encode_family_page, family_art_ready, page_panel_state, page_tree,
 };
+use crate::app::frontend::movies_page::MoviesPage;
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::frontend::shell_pass::{ShellComposition, TexturedDraw, encode_shell_pass};
 use crate::app::frontend::shell_transition::ShellSlideKind;
 use crate::app::frontend::skirmish_shell_render::gui_paint::{
@@ -15,10 +18,13 @@ use crate::app::frontend::skirmish_shell_render::gui_paint::{
 };
 use crate::app::frontend::state::FrontendState;
 use crate::app::match_runtime::state::MatchState;
-use crate::app::persistence::PersistenceState;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
+use crate::app::saved_games_page::SavedGamesPage;
 use crate::app::state::PlatformState;
+use crate::app::strings::Strings;
+use crate::render::movie_backdrop::WidePage;
 use crate::render::shell_surface_present::SurfaceEffects;
 use crate::render::shell_text::ShellTextDraw;
 use crate::ui::movies_credits_shell::{
@@ -68,41 +74,41 @@ fn movie_list_status_key(shell_controller: &DialogController) -> Option<&'static
 }
 
 /// Paint dialog `0x129`. Returns `false` when the shell chrome is missing.
-pub(crate) fn render_movie_list(
+pub(crate) fn render_movie_list<R>(
     platform: &mut PlatformState,
     renderer: &RendererState,
+    shell_art: &mut ShellArt,
     frontend: &mut FrontendState,
+    movie_player: &MoviePlayer<R>,
+    movies: &MoviesPage,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
     match_state: &mut MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
     process_assets: &ProcessAssets,
-    persistence: &PersistenceState,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+    saved_games: &SavedGamesPage,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> Result<bool> {
-    if !family_art_ready(
-        renderer,
-        frontend,
-        process_assets,
-        &persistence.options_profile,
-    ) {
+    if !family_art_ready(renderer, shell_art, process_assets, settings) {
         return Ok(false);
     }
-    let layout = crate::app::frontend::shell_layout::movie_list_layout(&renderer.gpu);
+    let layout = crate::app::frontend::shell_layout::movie_list_layout(
+        &renderer.gpu,
+        settings.wide_main_menu(),
+    );
     let (page, dialog) = (&layout.page, MOVIE_LIST_DIALOG);
     let rect_of = |id| layout.rect_of(id);
-    let tree = page_tree(
-        &mut frontend.shell_controller,
-        dialog,
-        movie_list_nodes,
-        rect_of,
-        &[],
-    );
-    let status = |frontend: &FrontendState| {
-        movie_list_status_key(&frontend.shell_controller).map(str::to_owned)
-    };
+    let tree = page_tree(dialogs, dialog, movie_list_nodes, rect_of, &[]);
+    let status = |_: &FrontendState| movie_list_status_key(dialogs).map(str::to_owned);
     let kind = ShellSlideKind::MovieList;
     let panel = page_panel_state(
+        shell_art,
         frontend,
-        process_assets,
+        strings,
         kind,
         true,
         status,
@@ -113,19 +119,18 @@ pub(crate) fn render_movie_list(
     // the list box and the prompt stay blank.
     let leaving = panel.leaving;
     let title = MOVIE_LIST_PAGE.title_key;
-    let mut frame = FamilyFrame::new("Movie List Shell", page, panel, title).on(
-        &frontend.shell_controller,
-        dialog,
-        &tree,
-    );
-    frame.backdrop = true;
+    let mut frame =
+        FamilyFrame::new("Movie List Shell", page, panel, title).on(dialogs, dialog, &tree);
+    frame.backdrop = !page.is_wide();
+    frame.wide =
+        main_menu::wide_still_draws(renderer, shell_art, frontend, page, WidePage::MovieList);
     if !leaving {
         // The list over its widget, its rows the movies' captions: only the
         // rows it shows are named.
-        let controller = &frontend.shell_controller;
+        let controller = &*dialogs;
         let gui = controller.gui();
         let mut bar = None;
-        if let Some(list) = frontend.movie_list.as_ref()
+        if let Some(list) = movies.list()
             && let Some(node) = find_family_list(controller, dialog)
             && let Some(geometry) = gui.list_geometry(node)
         {
@@ -136,7 +141,7 @@ pub(crate) fn render_movie_list(
                 (id == FAMILY_LIST_ID).then(|| {
                     let rows = list.iter().enumerate();
                     rows.map(|(row, movie)| match shown.contains(&row) {
-                        true => (process_assets.csf_text(movie.label_key), u32::MAX),
+                        true => (strings.text(movie.label_key), u32::MAX),
                         false => (String::new(), u32::MAX),
                     })
                     .collect()
@@ -151,9 +156,14 @@ pub(crate) fn render_movie_list(
                 over,
                 &platform.ime,
                 &renderer.bit_font,
-                frontend,
-                match_state,
-                process_assets,
+                shell_art,
+                dialogs,
+                crate::app::shell_rules::active_rules(
+                    rules_source,
+                    shell_rules,
+                    &match_state.sim_runtime,
+                ),
+                strings,
                 gui,
                 node,
                 page.scale,
@@ -161,7 +171,12 @@ pub(crate) fn render_movie_list(
                 style,
             );
         }
-        frame.list_boxes.push((layout.list, bar));
+        if page.is_wide() {
+            let backing = main_menu::wide_list_backing(shell_art, layout.list);
+            frame.under.extend(backing);
+        } else {
+            frame.list_boxes.push((layout.list, bar));
+        }
         if let Some((gui, root)) = frame.buttons {
             let prompt = [MOVIE_LIST_PROMPT];
             let style = GuiStyle::default();
@@ -170,9 +185,14 @@ pub(crate) fn render_movie_list(
                 over,
                 &platform.ime,
                 &renderer.bit_font,
-                frontend,
-                match_state,
-                process_assets,
+                shell_art,
+                dialogs,
+                crate::app::shell_rules::active_rules(
+                    rules_source,
+                    shell_rules,
+                    &match_state.sim_runtime,
+                ),
+                strings,
                 gui,
                 root,
                 prompt,
@@ -184,10 +204,18 @@ pub(crate) fn render_movie_list(
     encode_family_page(
         platform,
         renderer,
+        shell_art,
         frontend,
+        movie_player,
+        movies,
+        dialogs,
+        shell_layout,
         match_state,
-        process_assets,
-        persistence,
+        rules_source,
+        shell_rules,
+        strings,
+        settings,
+        saved_games,
         encoder,
         destination,
         frame,
@@ -212,31 +240,28 @@ pub(crate) fn render_fullscreen_black(
 }
 
 /// Paint the active full-screen movie on black, without a cursor.
-pub(crate) fn render_fullscreen_movie(
+pub(crate) fn render_fullscreen_movie<R>(
     renderer: &RendererState,
-    fullscreen_movie: &Option<FullscreenMovie>,
+    movie_player: &MoviePlayer<R>,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> Result<()> {
-    let Some(movie) = fullscreen_movie.as_ref() else {
+    let Some(movie) = movie_player.movie() else {
         return Ok(());
     };
     let instance = movie.instance(
-        renderer.gpu.config.width as i32,
-        renderer.gpu.config.height as i32,
+        renderer.gpu.config().width as i32,
+        renderer.gpu.config().height as i32,
     );
     let draws = [TexturedDraw {
         texture: movie.surface().batch_texture(),
         instances: vec![instance],
     }];
-    let subtitle: Vec<_> = movie
-        .subtitle_text(
-            &renderer.bit_font,
-            renderer.gpu.config.width as i32,
-            renderer.gpu.config.height as i32,
-        )
-        .into_iter()
-        .collect();
+    let subtitle: Vec<_> = movie.subtitle_text(
+        &renderer.bit_font,
+        renderer.gpu.config().width as i32,
+        renderer.gpu.config().height as i32,
+    );
     encode_shell_pass(
         renderer,
         encoder,
@@ -255,23 +280,19 @@ pub(crate) fn render_fullscreen_movie(
 pub(crate) fn render_credits_roll(
     window_active: bool,
     renderer: &RendererState,
-    credits_roll: &mut Option<CreditsRollSession>,
+    movies: &mut MoviesPage,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
 ) -> Result<()> {
-    let screen_w = renderer.gpu.config.width;
-    let screen_h = renderer.gpu.config.height;
+    let screen_w = renderer.gpu.config().width;
+    let screen_h = renderer.gpu.config().height;
     let viewport = super::credits_roll::CreditsViewport::new(screen_w, screen_h);
-    let active = window_active;
-    let Some(session) = credits_roll.as_mut() else {
+    let Some(glyphs) = movies.credits_text(&renderer.bit_font, viewport, window_active) else {
         return Ok(());
     };
-    if active || session.last_drawn.is_empty() {
-        session.last_drawn = session.roll.instances(&renderer.bit_font, viewport);
-    }
     // Glyphs are clipped to the 520 px box (0x006211D0 sets the clip rect).
     let text = [ShellTextDraw {
-        instances: session.last_drawn.clone(),
+        instances: glyphs.to_vec(),
         scissor: viewport.scissor,
     }];
     encode_shell_pass(
@@ -299,9 +320,8 @@ mod tests {
     fn list_rows_match_the_native_capture() {
         let list = RectPx::new(120, 128, 399, 304);
         // Selection fill measured at x 121..=518, y 129..=147.
-        let state = crate::ui::movies_credits_shell::active_movie_entries(
-            crate::ui::movies_credits_shell::MovieProgress::default(),
-        );
+        let state = crate::ui::movies_credits_shell::MovieCatalog::YurisRevenge
+            .entries(crate::ui::movies_credits_shell::MovieProgress::default());
         let geometry = |rows, top| list_box_geometry(list, rows, top, ListMetrics::RETAIL);
         let short = geometry(state.len(), 0);
         assert_eq!(short.row(0), RectPx::new(121, 129, 398, 19));
@@ -309,7 +329,7 @@ mod tests {
         assert!(short.scrollbar.is_none());
         // Retail list with all 17 movies (`list17-*.png`): bar columns
         // 499..=518, thumb rows 151..=352 at top 0 and 208..=409 at top 2.
-        let rows = crate::ui::movies_credits_shell::active_movie_entries(
+        let rows = crate::ui::movies_credits_shell::MovieCatalog::YurisRevenge.entries(
             crate::ui::movies_credits_shell::MovieProgress {
                 soviet: 7,
                 allied: 7,

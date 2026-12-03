@@ -207,7 +207,7 @@ fn session(request: &AiMatchRequest) -> SkirmishLaunchSession {
             }
         })
         .collect();
-    SkirmishLaunchSession::from_rows(
+    let mut session = SkirmishLaunchSession::from_rows(
         SkirmishLaunchMode::stock(crate::skirmish_launch::BATTLE_MODE_ID)
             .expect("the stock Battle row"),
         Some(request.map.clone()),
@@ -215,7 +215,15 @@ fn session(request: &AiMatchRequest) -> SkirmishLaunchSession {
         0,
         opponents,
         SkirmishLaunchOptions::default(),
-    )
+    );
+    // The trainer measures the tactical policy against the original AI,
+    // not changes in the default skirmish AI's tuning.
+    session.original_ai_slots = session
+        .opponents
+        .iter()
+        .map(|seat| seat.raw_slot_index)
+        .collect();
+    session
 }
 
 /// Play the match the request holds, and report how it ended.
@@ -242,7 +250,7 @@ fn load(retail_dir: &Path, request: &AiMatchRequest) -> Result<HeadlessScenario,
         .runtime
         .resources_mut()
         .rules
-        .set_vera_ai(request.policy);
+        .set_vera_ai_policy(request.policy);
     scenario.runtime.simulation.begin_match_handoff();
     Ok(scenario)
 }
@@ -300,7 +308,11 @@ fn run(
                 crate::map::entities::EntityCategory::Structure => detail.structures += 1,
             }
             if entity.category() != crate::map::entities::EntityCategory::Structure
-                && simulation.mega_mission(entity.stable_id()).is_attack_move()
+                && crate::sim::mission::mega_mission::mega_mission(
+                    simulation.entities(),
+                    entity.stable_id(),
+                )
+                .is_attack_move()
             {
                 detail.marching += 1;
             }

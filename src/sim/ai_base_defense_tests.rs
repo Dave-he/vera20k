@@ -313,9 +313,7 @@ fn row_cells(row: &Value, field: &str) -> Vec<u32> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|cell| {
-            pack_base_plan_cell(int(&cell[0]) as i32, int(&cell[1]) as i32)
-        })
+        .map(|cell| pack_base_plan_cell(int(&cell[0]) as i32, int(&cell[1]) as i32))
         .collect()
 }
 
@@ -524,7 +522,29 @@ fn production_takes_the_supplied_cell() {
         .expect("the yard");
 
     assert!(
-        choose_next_production(&mut sim, &rules, owner, 0),
+        choose_next_production(
+            sim.playfield_bounds(),
+            sim.playfield_size_height(),
+            sim.object_placement_scope_depth(),
+            &sim.substrate.occupancy,
+            &sim.substrate.raw_cell_occupation,
+            &sim.substrate.base_reservations,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.terrain_objects,
+            &sim.session,
+            &sim.debug_tools,
+            &mut sim.scenario_rng,
+            &mut sim.houses,
+            sim.map.zone_grid.as_ref(),
+            sim.map.path_grid.as_deref(),
+            sim.map.resolved_terrain.as_ref(),
+            sim.map.overlay_grid.as_ref(),
+            &rules,
+            owner,
+            0,
+        ),
         "the choice took the supplied cell"
     );
 
@@ -633,8 +653,16 @@ fn production_state_feeds_the_choice_as_native() {
         height,
     );
 
-    let choice = DefenseChoice::of_house(&sim, &rules, owner, int(&row["index"]) as usize)
-        .expect("the house's choice");
+    let choice = DefenseChoice::of_house(
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.houses,
+        &rules,
+        owner,
+        int(&row["index"]) as usize,
+    )
+    .expect("the house's choice");
     assert_eq!(choice.buildings.len(), 9, "every building is the house's");
     assert!(check_choice(row, &choice, row_nodes(row)));
 }

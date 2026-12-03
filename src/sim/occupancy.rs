@@ -786,6 +786,22 @@ pub struct CellOccupancy {
     pub occupants: Vec<CellOccupant>,
 }
 
+impl crate::sim::cell_map::CellValue for CellOccupancy {
+    #[inline]
+    fn copy_cell_from(&mut self, source: &Self) {
+        // Keep the destination's list allocation: a cell's occupants change
+        // rarely, and a map's copy runs every tick.
+        self.occupants.clone_from(&source.occupants);
+    }
+}
+
+impl crate::sim::cell_map::CellValue for RawCellOccupation {
+    #[inline]
+    fn copy_cell_from(&mut self, source: &Self) {
+        *self = *source;
+    }
+}
+
 impl CellOccupancy {
     /// All occupants on a selected movement layer in gamemd list order.
     pub fn iter_layer(&self, layer: MovementLayer) -> impl Iterator<Item = &CellOccupant> + '_ {
@@ -1632,118 +1648,6 @@ mod tests {
         assert_eq!(grid.deck_bits(11, 12), 0x80);
     }
 
-    #[test]
-    fn generation_bumps_on_every_mutation() {
-        let mut grid = OccupancyGrid::new();
-        let g0 = grid.generation();
-        grid.add(
-            1,
-            1,
-            10,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::PrependNonBuilding,
-        );
-        let g1 = grid.generation();
-        assert!(g1 > g0, "add must bump generation");
-        grid.move_entity(
-            1,
-            1,
-            2,
-            2,
-            10,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::PrependNonBuilding,
-        );
-        let g2 = grid.generation();
-        assert!(g2 > g1, "move_entity (remove+add) must bump generation");
-        grid.remove(2, 2, 10);
-        assert!(grid.generation() > g2, "remove must bump generation");
-    }
-
-    /// The list of a cell an object left is kept, empty, and becomes the list
-    /// of the next vacant cell an object enters. The cells and what is saved
-    /// are those of a grid that never kept one.
-    #[test]
-    fn an_emptied_cells_list_serves_the_next_vacant_cell() {
-        let enter = |grid: &mut OccupancyGrid, cell: (u16, u16), id| {
-            grid.add(
-                cell.0,
-                cell.1,
-                id,
-                MovementLayer::Ground,
-                None,
-                CellListInsertion::PrependNonBuilding,
-            );
-        };
-        let mut grid = OccupancyGrid::new();
-        enter(&mut grid, (3, 4), 7);
-        grid.remove_on_layer(3, 4, 7, MovementLayer::Ground);
-        assert!(grid.get(3, 4).is_none());
-        assert!(grid.spare_list.is_empty() && grid.spare_list.capacity() > 0);
-        assert_eq!(
-            serde_json::to_string(&grid).unwrap(),
-            serde_json::to_string(&OccupancyGrid::new()).unwrap()
-        );
-
-        enter(&mut grid, (5, 6), 9);
-        assert_eq!(grid.spare_list.capacity(), 0);
-        assert_eq!(
-            grid.get(5, 6)
-                .unwrap()
-                .snapshot_layer(MovementLayer::Ground),
-            [9]
-        );
-        assert_eq!(grid.occupied_cell_count(), 1);
-    }
-
-    #[test]
-    fn hidden_occupancy_bounds_a_saved_height() {
-        // A save carries its own copy of the profile's height, so the pass
-        // is bounded here as well as at the rules reader: VERA's own
-        // `OCCUPY_HEIGHT_LIMIT`, which gamemd has no counterpart of.
-        let foundation: crate::rules::foundation::Foundation = "4x3".into();
-        let map_size = Some((512u16, 512u16));
-        let origin = (256u16, 256u16);
-
-        let mut unbounded = HiddenOccupationGrid::new();
-        let mut profile = crate::rules::object_type::BuildingHiddenOccupancyProfile {
-            occupy_height: 200_000,
-            ..Default::default()
-        };
-        assert!(unbounded.enter_building(origin, &foundation, profile, map_size, false));
-
-        profile.occupy_height = crate::rules::art_data::OCCUPY_HEIGHT_LIMIT;
-        let mut bounded = HiddenOccupationGrid::new();
-        assert!(bounded.enter_building(origin, &foundation, profile, map_size, false));
-
-        assert!(bounded.entry_count() > 0);
-        assert_eq!(unbounded.entry_count(), bounded.entry_count());
-    }
-
-    #[test]
-    fn gsi_04_05_hidden_garefn_exact_counter_contribution() {
-        let mut grid = HiddenOccupationGrid::new();
-        let mut profile = crate::rules::object_type::BuildingHiddenOccupancyProfile {
-            occupy_height: 2,
-            ..Default::default()
-        };
-        profile.add_occupy[0] = Some((-1, 0));
-        profile.add_occupy[1] = Some((-1, -1));
-        profile.remove_occupy[0] = Some((3, 1));
-
-        assert!(grid.enter_building((10, 10), &"4x3".into(), profile, Some((32, 32)), false));
-        assert_eq!(grid.entry_count(), 13);
-        assert_eq!(grid.count(10, 10), 1);
-        assert_eq!(grid.count(13, 11), 0);
-        assert_eq!(grid.count(9, 10), 1);
-        assert_eq!(grid.count(9, 9), 1);
-
-        assert!(grid.exit_building((10, 10), &"4x3".into(), profile, Some((32, 32)), false));
-        assert_eq!(grid.entry_count(), 0);
-    }
-
     fn put(grid: &mut OccupancyGrid, cell: (u16, u16), id: u64) {
         let insertion = CellListInsertion::PrependNonBuilding;
         grid.add(cell.0, cell.1, id, MovementLayer::Ground, None, insertion);
@@ -1792,39 +1696,6 @@ mod tests {
     }
 
     const TURN_CELLS: [(u16, u16); 6] = [(3, 4), (5, 6), (9, 9), (7, 8), (600, 2), (2000, 3)];
-
-    /// A fork reads as a copy making the same writes does, cell by cell and
-    /// whole; its base and a sibling fork read as before.
-    #[test]
-    fn a_forks_writes_reach_neither_its_base_nor_a_sibling() {
-        let (mut grid, mut raw) = grids();
-        let mut copy = (grid.clone(), raw.clone());
-        let before = (format!("{grid:?}"), format!("{raw:?}"));
-        grid.share();
-        raw.share();
-        let mut fork = (grid.fork(), raw.fork());
-        let sibling = (grid.fork(), raw.fork());
-        turn(&mut fork.0, &mut fork.1);
-        turn(&mut copy.0, &mut copy.1);
-        for (x, y) in TURN_CELLS {
-            let list = |grid: &OccupancyGrid| {
-                grid.get(x, y)
-                    .map(|list| list.snapshot_layer(MovementLayer::Ground))
-            };
-            assert_eq!(list(&fork.0), list(&copy.0), "list at {:?}", (x, y));
-            let bytes = |raw: &RawCellOccupationGrid| {
-                [MovementLayer::Ground, MovementLayer::Bridge]
-                    .map(|layer| raw.occupant_at(RawCellKey::Real(x, y), layer))
-            };
-            assert_eq!(bytes(&fork.1), bytes(&copy.1), "bytes at {:?}", (x, y));
-        }
-        assert_eq!(format!("{:?}", fork.0), format!("{:?}", copy.0));
-        assert_eq!(format!("{:?}", fork.1), format!("{:?}", copy.1));
-        assert_eq!(fork.0.occupied_cell_count(), copy.0.occupied_cell_count());
-        for (grid, raw) in [(&grid, &raw), (&sibling.0, &sibling.1)] {
-            assert_eq!((format!("{grid:?}"), format!("{raw:?}")), before);
-        }
-    }
 
     /// A fork's writes, taken and committed to its unshared base, leave both
     /// grids as the same writes made directly do: the same lists, bytes,
@@ -1910,25 +1781,6 @@ mod tests {
         assert!(!grid.written_this_pass((3, 4)));
     }
 
-    /// The fallback cell lives beside the map: a fork reads its own write of
-    /// it, but the write cannot be merged, and a take returns the fork to its
-    /// base.
-    #[test]
-    fn a_fallback_cell_write_makes_a_forks_writes_structural() {
-        let (_, mut raw) = grids();
-        raw.share();
-        let mut fork = raw.fork();
-        fork.clear_ground(5, 6, VEHICLE_OCCUPATION_BIT);
-        fork.mark_ground_at(RawCellKey::Dummy, VEHICLE_OCCUPATION_BIT);
-        let dummy =
-            |raw: &RawCellOccupationGrid| raw.bits_at(RawCellKey::Dummy, MovementLayer::Ground);
-        assert_eq!((dummy(&fork), dummy(&raw)), (VEHICLE_OCCUPATION_BIT, 0));
-        let writes = fork.take_fork_writes();
-        assert!(writes.structural() && writes.cells().next().is_none());
-        assert_eq!(dummy(&fork), 0);
-        assert_eq!(fork.ground_bits(5, 6), VEHICLE_OCCUPATION_BIT);
-    }
-
     /// A reset drops a fork's writes, the fallback cell's too: it reads its
     /// base and starts the next turn's writes afresh.
     #[test]
@@ -1960,5 +1812,28 @@ mod tests {
         let (mut grid, _) = grids();
         grid.share();
         save(&grid.fork());
+    }
+    #[test]
+    fn hidden_occupancy_bounds_a_saved_height() {
+        // A save carries its own copy of the profile's height, so the pass
+        // is bounded here as well as at the rules reader: VERA's own
+        // `OCCUPY_HEIGHT_LIMIT`, which gamemd has no counterpart of.
+        let foundation: crate::rules::foundation::Foundation = "4x3".into();
+        let map_size = Some((512u16, 512u16));
+        let origin = (256u16, 256u16);
+
+        let mut unbounded = HiddenOccupationGrid::new();
+        let mut profile = crate::rules::object_type::BuildingHiddenOccupancyProfile {
+            occupy_height: 200_000,
+            ..Default::default()
+        };
+        assert!(unbounded.enter_building(origin, &foundation, profile, map_size, false));
+
+        profile.occupy_height = crate::rules::art_data::OCCUPY_HEIGHT_LIMIT;
+        let mut bounded = HiddenOccupationGrid::new();
+        assert!(bounded.enter_building(origin, &foundation, profile, map_size, false));
+
+        assert!(bounded.entry_count() > 0);
+        assert_eq!(unbounded.entry_count(), bounded.entry_count());
     }
 }

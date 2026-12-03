@@ -6,6 +6,7 @@
 //! use an isolated RA2_DIR.
 
 use super::*;
+use crate::app::maps::Maps;
 use crate::app::match_runtime::session::SessionMode;
 use crate::app::persistence::wol_profile::{WOLINFO_INI, WolInfoFile};
 use crate::app::shell_network_setup::{
@@ -17,6 +18,7 @@ use crate::app::shell_wol::{
     SERVER_STATUS_READY, WolApiStatus, WolLoginAccepted, WolProvider, WolServer, WolServerList,
     WolServiceEvent, WolServiceRequest, service_event,
 };
+use crate::app::strings::Strings;
 use crate::ui::chat_translation::{ChatLanguage, ChatTranslation};
 use crate::ui::shell::geom::RectPx;
 use crate::ui::wol_chat::WolChatLine;
@@ -41,8 +43,14 @@ mod test_service;
 pub enum WolTarget {
     /// `0x10F` settled after a controlled server list, empty fields.
     LoginSteady,
-    /// VERA Online's initial guest/account chooser; nothing is sent.
+    /// VERA Online's sign-in page as Internet opens it; nothing is sent.
     ModernLoginPage,
+    /// That page's Back, sliding out to the main menu; nothing is sent.
+    ModernLoginBack,
+    /// Escape on that page, as Back; nothing is sent.
+    ModernLoginEscape,
+    /// A message box over the online backdrop; nothing is sent.
+    ModernMessage,
     /// Its sign-in form with a username and password typed and Remember
     /// password ticked; nothing is sent.
     ModernLogin,
@@ -105,11 +113,9 @@ pub enum WolTarget {
     LobbyKicked,
     /// A lost connection during a WOL match: one `TXT_WOL_CONNLOST` row.
     IngameConnectionLost,
-    /// A page during a WOL match: its two rows, then PageUser opens `0xCF`
-    /// prefilled with the pager and a reply is paged; the match runs on.
+    /// A private message during a WOL match appears on the battlefield. The
+    /// former pager shortcut leaves it in play.
     IngamePage,
-    /// The same, then Cancel ends state 7.
-    IngamePageCancel,
     /// The same, then the match left: the runner logs in again first, and
     /// `0x10F` settles.
     AbortRelogin,
@@ -163,6 +169,8 @@ pub enum WolTarget {
     /// The same, then Create Game: `0xC3` on Red Alert 2's box art, its
     /// Ranked game box's help hovered.
     ModernCreate,
+    /// [`Self::QmRequesting`]'s page as the normal online visit shows it.
+    ModernQuickMatch,
     /// The same, then a click on Tanya: VERA's player card with her badge,
     /// country and season record, her season row's help hovered.
     ModernPlayerCard,
@@ -393,6 +401,9 @@ impl WolTarget {
         matches!(
             self,
             Self::ModernLoginPage
+                | Self::ModernLoginBack
+                | Self::ModernLoginEscape
+                | Self::ModernMessage
                 | Self::ModernLogin
                 | Self::ModernUsername
                 | Self::ModernCreateAccount
@@ -408,6 +419,9 @@ impl WolTarget {
             self,
             Self::LoginSteady
                 | Self::ModernLoginPage
+                | Self::ModernLoginBack
+                | Self::ModernLoginEscape
+                | Self::ModernMessage
                 | Self::ModernLogin
                 | Self::ModernUsername
                 | Self::ModernCreateAccount
@@ -592,6 +606,7 @@ impl WolTarget {
             Self::QmTestService
                 | Self::QmTestServiceOk
                 | Self::QmRequesting
+                | Self::ModernQuickMatch
                 | Self::QmMatchbotLines
                 | Self::QmNoAgent
                 | Self::QmServerUnavailable
@@ -642,7 +657,6 @@ impl WolTarget {
                 | Self::InternetMenu
                 | Self::IngameConnectionLost
                 | Self::IngamePage
-                | Self::IngamePageCancel
                 | Self::AbortRelogin
                 | Self::VerifyDialog
                 | Self::ClanLeaver
@@ -672,7 +686,6 @@ impl WolTarget {
                 | Self::InternetMenu
                 | Self::IngameConnectionLost
                 | Self::IngamePage
-                | Self::IngamePageCancel
                 | Self::AbortRelogin
                 | Self::ClanLeaver
                 | Self::ClanSurrender
@@ -686,6 +699,9 @@ impl WolTarget {
 pub(crate) const WOL_CHECKPOINTS: &[(&str, WolTarget)] = &[
     ("wol-0x10f-steady", WolTarget::LoginSteady),
     ("wol-modern-login-page", WolTarget::ModernLoginPage),
+    ("wol-modern-login-back", WolTarget::ModernLoginBack),
+    ("wol-modern-login-escape", WolTarget::ModernLoginEscape),
+    ("wol-modern-message", WolTarget::ModernMessage),
     ("wol-modern-login", WolTarget::ModernLogin),
     ("wol-modern-username", WolTarget::ModernUsername),
     ("wol-modern-create-account", WolTarget::ModernCreateAccount),
@@ -720,7 +736,6 @@ pub(crate) const WOL_CHECKPOINTS: &[(&str, WolTarget)] = &[
     ("wol-0x113-kicked", WolTarget::LobbyKicked),
     ("wol-ingame-connlost", WolTarget::IngameConnectionLost),
     ("wol-ingame-page", WolTarget::IngamePage),
-    ("wol-ingame-page-cancel", WolTarget::IngamePageCancel),
     ("wol-abort-relogin", WolTarget::AbortRelogin),
     ("wol-0x113-join-admission", WolTarget::JoinAdmission),
     ("wol-0xe1-password", WolTarget::JoinPassword),
@@ -758,6 +773,7 @@ pub(crate) const WOL_CHECKPOINTS: &[(&str, WolTarget)] = &[
         },
     ),
     ("wol-modern-create", WolTarget::ModernCreate),
+    ("wol-modern-quick-match", WolTarget::ModernQuickMatch),
     ("wol-modern-player-card", WolTarget::ModernPlayerCard),
     ("wol-modern-change-country", WolTarget::ModernChangeCountry),
     ("wol-modern-room-options", WolTarget::ModernRoomOptions),
@@ -976,7 +992,7 @@ pub(super) struct WolCapture {
     options_before: Option<(Option<Vec<u8>>, WolPreferences)>,
     /// The locale `0xFE` OK sent, ahead of the runner's requests.
     chosen_locale: Option<i32>,
-    /// The sim tick when the in-match `0xCF` sent its page.
+    /// The sim tick when the in-match page arrived.
     page_tick: Option<u64>,
 }
 
@@ -1026,7 +1042,7 @@ impl WolCapture {
         );
         let message = player_card::layout(state.frontend.wol.as_ref(), &state.renderer.gpu).message;
         let countries = |state: &AppState| {
-            player_card::view(&state.frontend, &state.process_assets, &state.renderer.gpu)
+            player_card::view(&state.frontend, &state.strings, &state.renderer.gpu)
                 .and_then(|view| view.countries.map(|list| (view.rows, list)))
         };
         // The open list's row for `locale` and the top row it should open at.
@@ -1068,7 +1084,7 @@ impl WolCapture {
         welcome_click(state, list.popup.row_rect(row).context("the picked row")?);
         ensure!(countries(state).is_none(), "the pick left the list open");
         ensure!(
-            state.persistence.options_profile.online_locale == locale,
+            state.settings.online_locale() == locale,
             "VERA.INI did not keep {locale}"
         );
         let requests = self.requests(&mut state.frontend.wol, frame)?;
@@ -1120,7 +1136,12 @@ impl WolCapture {
         self.target.in_match() && self.phase == WolPhase::Loading && *screen == GameScreen::InGame
     }
 
-    pub(super) fn ready(&self, frontend: &FrontendState, match_state: &MatchState) -> Result<bool> {
+    pub(super) fn ready(
+        &self,
+        frontend: &FrontendState,
+        loading: &LoadingScreen,
+        match_state: &MatchState,
+    ) -> Result<bool> {
         if self.phase == WolPhase::Loading {
             if self.target.in_match() {
                 return Ok(false);
@@ -1130,7 +1151,7 @@ impl WolCapture {
                 "the WOL handoff became offline"
             );
             return Ok(frontend.screen == GameScreen::Loading
-                && crate::app::loading::pump::next_native_loading_frame(frontend)
+                && crate::app::loading::pump::next_native_loading_frame(loading)
                     == Some(crate::app::loading::pump::NextLoadingFrame::First));
         }
         // Behind a box `0x10E`/`0x10F` is gone, and with it the status line;
@@ -1158,10 +1179,9 @@ impl WolCapture {
             || frontend.shell_route == ShellRoute::NetworkSetup;
         if let Some(menu) = match self.target {
             WolTarget::InternetMenu => Some(crate::ui::pause_menu::InGameMenuState::Menu),
-            WolTarget::IngameConnectionLost | WolTarget::IngamePageCancel => {
+            WolTarget::IngameConnectionLost | WolTarget::IngamePage => {
                 Some(crate::ui::pause_menu::InGameMenuState::Closed)
             }
-            WolTarget::IngamePage => Some(crate::ui::pause_menu::InGameMenuState::Page),
             WolTarget::ClanSurrender => Some(crate::ui::pause_menu::InGameMenuState::Surrender),
             WolTarget::ClanLeaver => Some(crate::ui::pause_menu::InGameMenuState::Closed),
             _ => None,
@@ -1177,12 +1197,12 @@ impl WolCapture {
                     let count = message.reveal_count() as usize;
                     count == 0 || count > message.text.encode_utf16().count() + 8
                 });
-            // State 7 keeps the match running (the modal pump's Main_Tick).
-            let ran_on = self.page_tick.is_none_or(|sent| {
+            // The match must still advance after an in-game page arrives.
+            let ran_on = self.page_tick.is_none_or(|received| {
                 match_state
                     .sim_runtime
                     .runtime()
-                    .is_some_and(|runtime| runtime.simulation.session().tick() > sent)
+                    .is_some_and(|runtime| runtime.simulation.session().tick() > received)
             });
             return Ok(self.phase == WolPhase::Settle(0)
                 && frontend.screen == GameScreen::InGame
@@ -1190,9 +1210,7 @@ impl WolCapture {
                 && ran_on
                 && (!matches!(
                     self.target,
-                    WolTarget::IngameConnectionLost
-                        | WolTarget::IngamePage
-                        | WolTarget::IngamePageCancel
+                    WolTarget::IngameConnectionLost | WolTarget::IngamePage
                 ) || revealed));
         }
         // The guest's badge help types itself out in the room's own status
@@ -1211,8 +1229,9 @@ impl WolCapture {
 
     pub(super) fn receipt(
         &self,
-        game_config: &Option<GameConfig>,
+        game_config: Option<&GameConfig>,
         frontend: &FrontendState,
+        dialogs: &crate::ui::shell::controller::DialogController,
     ) -> Value {
         let visit = frontend.wol.as_ref();
         json!({
@@ -1224,12 +1243,12 @@ impl WolCapture {
             "shell_route": format!("{:?}", frontend.shell_route),
             "mode": visit.and_then(|visit| visit.mode()).map(|mode| mode.native()),
             "authenticated": visit.is_some_and(|visit| visit.authenticated()),
-            "wolinfo": game_config.as_ref().and_then(|config| {
+            "wolinfo": game_config.and_then(|config| {
                 std::fs::read_to_string(config.paths.settings_dir().join(WOLINFO_INI)).ok()
             }),
             "login": visit.and_then(|visit| visit.login()).map(|login| {
                 use crate::ui::wol_login::{FORGET, NICKNAME, PASSWORD, REMEMBER};
-                let ui = &frontend.shell_controller;
+                let ui = dialogs;
                 let flag = |id, prop, default| ui.flag(LOGIN_DIALOG, id, prop, default);
                 json!({
                     "nickname": ui.text(LOGIN_DIALOG, NICKNAME),
@@ -1373,11 +1392,16 @@ fn join_lobby(state: &mut AppState) {
     );
 }
 
-fn wol_setup_settled(frontend: &FrontendState, host: bool) -> bool {
+fn wol_setup_settled(
+    frontend: &FrontendState,
+    shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+    host: bool,
+) -> bool {
     MoviesCapture::slide_settled(
         frontend,
         ShellSlideKind::NetworkSetup(crate::app::shell_network_setup::setup_dialog(
             frontend,
+            shell_layout,
             host,
             crate::ui::multiplayer_setup::SetupFlavor::Wol,
         )),
@@ -1406,14 +1430,14 @@ fn options_button(state: &mut AppState, id: u16) -> Result<()> {
     Ok(())
 }
 
-fn settings_path(game_config: &Option<GameConfig>) -> Result<std::path::PathBuf> {
-    let config = game_config.as_ref().context("capture game config")?;
+fn settings_path(game_config: Option<&GameConfig>) -> Result<std::path::PathBuf> {
+    let config = game_config.context("capture game config")?;
     Ok(crate::app::persistence::profile_file::path(
         config.paths.settings_dir(),
     ))
 }
 
-fn read_settings(game_config: &Option<GameConfig>) -> Result<Option<Vec<u8>>> {
+fn read_settings(game_config: Option<&GameConfig>) -> Result<Option<Vec<u8>>> {
     let path = settings_path(game_config)?;
     match std::fs::read(&path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -1422,7 +1446,7 @@ fn read_settings(game_config: &Option<GameConfig>) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn restore_settings(game_config: &Option<GameConfig>, bytes: Option<Vec<u8>>) -> Result<()> {
+fn restore_settings(game_config: Option<&GameConfig>, bytes: Option<Vec<u8>>) -> Result<()> {
     let path = settings_path(game_config)?;
     match bytes {
         Some(bytes) => std::fs::write(&path, bytes),
@@ -1528,13 +1552,13 @@ fn player_row_rect(gpu: &GpuContext, wol: Option<&WolVisit>, name: &str) -> Resu
 
 /// Three IRC records; the preferred-server draw left record 1 selected.
 /// `wolinfoMD.ini` beside the isolated VERA.INI.
-fn info_file(game_config: &Option<GameConfig>) -> Result<WolInfoFile> {
-    let config = game_config.as_ref().context("capture game config")?;
+fn info_file(game_config: Option<&GameConfig>) -> Result<WolInfoFile> {
+    let config = game_config.context("capture game config")?;
     Ok(WolInfoFile::in_directory(config.paths.settings_dir()))
 }
 
 /// The target's persona file, only in the separately marked settings root.
-fn write_wolinfo(game_config: &Option<GameConfig>, target: WolTarget) -> Result<()> {
+fn write_wolinfo(game_config: Option<&GameConfig>, target: WolTarget) -> Result<()> {
     let root = super::lan::LanCapture::isolated_settings_root(game_config)?;
     std::fs::write(root.join(WOLINFO_INI), target.wolinfo()).context("write wolinfoMD.ini")
 }
@@ -1577,16 +1601,15 @@ fn welcome_click(state: &mut AppState, rect: RectPx) {
 }
 
 /// The open `0x10F` and the shell's widgets it stands on.
-fn login_mut(
-    frontend: &mut FrontendState,
+fn login_mut<'a>(
+    frontend: &'a mut FrontendState,
+    dialogs: &'a mut crate::ui::shell::controller::DialogController,
 ) -> Result<(
-    &mut crate::ui::wol_login::WolLoginState,
-    &mut crate::ui::shell::controller::DialogController,
+    &'a mut crate::ui::wol_login::WolLoginState,
+    &'a mut crate::ui::shell::controller::DialogController,
 )> {
     match frontend.wol.as_mut().map(|visit| &mut visit.page) {
-        Some(crate::app::shell_wol::WolPage::Login(login)) => {
-            Ok((login, &mut frontend.shell_controller))
-        }
+        Some(crate::app::shell_wol::WolPage::Login(login)) => Ok((login, dialogs)),
         _ => bail!("0x10F is not open"),
     }
 }
@@ -1610,10 +1633,26 @@ fn login_click(state: &mut AppState, rect: RectPx) {
 fn setup_view(
     renderer: &RendererState,
     frontend: &FrontendState,
+    dialogs: &crate::ui::shell::controller::DialogController,
+    shell_layout: &crate::app::frontend::shell_layout::ShellLayout,
+    maps: &Maps,
     match_state: &MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     process_assets: &ProcessAssets,
+    strings: &Strings,
 ) -> Result<crate::ui::multiplayer_setup::SetupView> {
-    setup::view(renderer, frontend, match_state, process_assets).context("C2/C9 view")
+    setup::view(
+        renderer,
+        frontend,
+        dialogs,
+        shell_layout,
+        maps,
+        match_state,
+        rules,
+        process_assets,
+        strings,
+    )
+    .context("C2/C9 view")
 }
 
 /// Row `row`'s combo in `column` and the page row it stands on: VERA's room
@@ -1633,7 +1672,7 @@ fn row_combo(
 /// The joined game's host options again, naming a version of its map this
 /// guest cannot verify (another digest).
 fn unverified_host_options(
-    game_config: &Option<GameConfig>,
+    game_config: Option<&GameConfig>,
     scenario_catalog: &ScenarioCatalog,
     session: &MatchSession,
     process_assets: &ProcessAssets,
@@ -1641,7 +1680,7 @@ fn unverified_host_options(
     let launch = session.network_setup().context("C9 setup")?.clone();
     let file = launch.selected_map_file.clone().context("host map")?;
     let mut map_metadata = crate::app::shell_network_setup::local_map_metadata(
-        game_config.as_ref(),
+        game_config,
         scenario_catalog,
         process_assets,
         &file,
@@ -1684,22 +1723,48 @@ fn press_header(
     state: &mut AppState,
     group: crate::ui::multiplayer_setup::SetupGroup,
 ) -> Result<()> {
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        ),
+        &state.shell_rules,
+        &state.match_state.sim_runtime,
+    );
     let view = setup_view(
         &state.renderer,
         &state.frontend,
+        &state.dialogs,
+        &state.shell_layout,
+        &state.maps,
         &state.match_state,
+        rules,
         &state.process_assets,
+        &state.strings,
     )?;
     let row = view
         .headers
         .iter()
         .position(|header| header.as_ref().is_some_and(|header| header.group == group))
         .with_context(|| format!("{group:?}'s header"))?;
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        ),
+        &state.shell_rules,
+        &state.match_state.sim_runtime,
+    );
     let rect = crate::app::input::multiplayer_setup::layout(
         &state.renderer,
         &state.frontend,
+        &state.dialogs,
+        &state.shell_layout,
+        &state.maps,
         &state.match_state,
+        rules,
         &state.process_assets,
+        &state.strings,
     )
     .header_controls[row]
         .0;
@@ -1708,11 +1773,24 @@ fn press_header(
 }
 
 fn setup_button(state: &mut AppState, id: u16) -> Result<()> {
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        ),
+        &state.shell_rules,
+        &state.match_state.sim_runtime,
+    );
     let rect = crate::app::input::multiplayer_setup::layout(
         &state.renderer,
         &state.frontend,
+        &state.dialogs,
+        &state.shell_layout,
+        &state.maps,
         &state.match_state,
+        rules,
         &state.process_assets,
+        &state.strings,
     )
     .page
     .buttons
@@ -1738,12 +1816,15 @@ struct MyInfoShown {
     texts: Vec<(u16, String)>,
 }
 
-fn my_info_shown(frontend: &FrontendState) -> Result<MyInfoShown> {
+fn my_info_shown(
+    frontend: &FrontendState,
+    dialogs: &crate::ui::shell::controller::DialogController,
+) -> Result<MyInfoShown> {
     use crate::app::shell_wol::my_info;
     use crate::ui::wol_my_info::*;
     let page = my_info::page(frontend.wol.as_ref()).context("0x114")?;
-    let root = my_info::root(&frontend.shell_controller).context("0x114's widgets")?;
-    let gui = frontend.shell_controller.gui();
+    let root = my_info::root(dialogs).context("0x114's widgets")?;
+    let gui = dialogs.gui();
     let flag = |id: u16, prop: Prop| {
         crate::ui::shell::page::get(gui, root, id, prop) != Some(&vera20k_gui::Value::Bool(false))
     };

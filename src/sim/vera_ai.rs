@@ -32,13 +32,21 @@
 use crate::map::entities::EntityCategory;
 use crate::rules::mission_data::MissionType;
 use crate::rules::ruleset::RuleSet;
-use crate::rules::vera_ai::{SQUAD_COUNT, VeraAiPolicy};
+use crate::rules::vera_ai::SQUAD_COUNT;
 use crate::sim::ai_buildable::CountryBuildMasks;
 use crate::sim::ai_unit_choice::UnitChoiceKind;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::MegaMissionTarget;
-use crate::sim::intern::InternedId;
-use crate::sim::production::{CanBuild, can_build, find_factory};
+use crate::sim::entity_store::EntityStore;
+use crate::sim::ext_modules::ExtModules;
+use crate::sim::houses::Houses;
+use crate::sim::intern::{InternedId, StringInterner};
+use crate::sim::production::{CanBuild, ProductionState, can_build, find_factory};
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::trigger_runtime::TriggerRuntime;
+use crate::sim::world::TypeTechLevels;
+use crate::sim::world::gated::DebugTools;
+use crate::sim::world::order_object_token_admits;
 use crate::sim::world::{FrameEffects, Simulation};
 
 /// One combat object of the house and what it is worth, for the squad order.
@@ -148,7 +156,7 @@ fn priority_target(sim: &Simulation, rules: &RuleSet, enemy: InternedId) -> Opti
         .entities
         .owned_ids(enemy, EntityCategory::Structure)
     {
-        if !sim.order_object_token_admits(id) {
+        if !order_object_token_admits(&sim.substrate.entities, &sim.terrain_objects, id) {
             continue;
         }
         let Some(entity) = sim.substrate.entities.get(id) else {
@@ -206,10 +214,10 @@ pub(crate) fn update_vera_ai(
     owner: InternedId,
     frame_effects: &mut FrameEffects<'_>,
 ) {
-    if !plays_vera_ai(sim, rules, owner) {
+    if !plays_vera_ai(&sim.houses, &sim.session, rules, owner) {
         return;
     }
-    let policy = *rules.vera_ai();
+    let policy = *rules.vera_ai_policy();
     let frame = u64::from(sim.session.binary_frame());
     if frame % u64::from(policy.decision_period.max(1) as u32) != 0 {
         return;
@@ -260,14 +268,19 @@ pub(crate) fn update_vera_ai(
 }
 
 /// Check the scenario policy and the computer-house limit in native order.
-fn plays_vera_ai(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> bool {
-    let policy = rules.vera_ai();
+fn plays_vera_ai(
+    houses: &Houses,
+    session: &ScenarioSession,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> bool {
+    let policy = rules.vera_ai_policy();
     if !policy.enabled {
         return false;
     }
     let is_computer = |id: &InternedId| {
-        sim.houses.get(id).is_some_and(|house| {
-            !house.is_controlled_by_human(sim.session.rule_policy()) && !house.multiplay_passive()
+        houses.get(id).is_some_and(|house| {
+            !house.is_controlled_by_human(session.rule_policy()) && !house.multiplay_passive()
         })
     };
     if !is_computer(&owner) {
@@ -276,7 +289,7 @@ fn plays_vera_ai(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> bool {
     if policy.max_houses <= 0 {
         return true;
     }
-    sim.houses
+    houses
         .order()
         .iter()
         .filter(|id| is_computer(id))
@@ -347,15 +360,23 @@ fn order_guard(
 /// Fill an otherwise empty computer production choice on the policy's cadence.
 /// BuildingClass::Factory_AI @ 0x004500F0 consumes the choice and owns delivery.
 pub(crate) fn production_choice(
-    sim: &Simulation,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
     rules: &RuleSet,
     owner: InternedId,
     kind: UnitChoiceKind,
 ) -> Option<i32> {
-    if !rules.vera_ai().target_production || !plays_vera_ai(sim, rules, owner) {
+    if !rules.vera_ai_policy().target_production || !plays_vera_ai(houses, session, rules, owner) {
         return None;
     }
-    let policy = rules.vera_ai();
+    let policy = rules.vera_ai_policy();
     let (weight, period) = match kind {
         UnitChoiceKind::Infantry => (policy.infantry_weight, policy.infantry_period),
         UnitChoiceKind::Unit => (policy.vehicle_weight, policy.vehicle_period),
@@ -365,17 +386,17 @@ pub(crate) fn production_choice(
     if weight <= 0.0 || period <= 0 {
         return None;
     }
-    let frame = u64::from(sim.session.binary_frame());
+    let frame = u64::from(session.binary_frame());
     let period = period as u64;
     // The native house chooser runs every eight frames. Match the first
     // visit in each period so a cadence need not be a multiple of eight.
     if frame % period >= 8 {
         return None;
     }
-    let house = sim.houses.get(&owner)?;
-    let country = sim.interner.resolve(house.house_type_id());
+    let house = houses.get(&owner)?;
+    let country = interner.resolve(house.house_type_id());
     let masks = CountryBuildMasks::for_country(rules, country);
-    let super_weapons = sim.session.game_options().super_weapons;
+    let super_weapons = session.game_options().super_weapons;
     let category = kind.category();
     let candidates: Vec<i32> = rules
         .type_array_ids(category)
@@ -393,8 +414,40 @@ pub(crate) fn production_choice(
                     super_weapons,
                     rules,
                 )
-                && can_build(sim, rules, owner, object, false, true) == CanBuild::Yes
-                && find_factory(sim, rules, owner, object, false, true, true).is_some())
+                && can_build(
+                    entities,
+                    interner,
+                    type_tech_levels,
+                    production,
+                    session,
+                    debug_tools,
+                    houses,
+                    triggers,
+                    ext_modules,
+                    rules,
+                    owner,
+                    object,
+                    false,
+                    true,
+                ) == CanBuild::Yes
+                && find_factory(
+                    entities,
+                    interner,
+                    type_tech_levels,
+                    production,
+                    session,
+                    debug_tools,
+                    houses,
+                    triggers,
+                    ext_modules,
+                    rules,
+                    owner,
+                    object,
+                    false,
+                    true,
+                    true,
+                )
+                .is_some())
             .then_some(index)
         })
         .collect();

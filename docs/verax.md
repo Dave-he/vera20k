@@ -94,8 +94,7 @@ policy; its ordinary Enter orders and boarding admission reuse the native-derive
 (`FootClass::ClickedAction` at `0x004D74E0`, `UnitClass::Receive_Radio` at `0x00737430`).
 VeraX is orthogonal to the other extensions: it combines with Ares and NPatch,
 which every build holds and whose game data switches them on
-([Ares](ares.md), [NPatch](npatch.md)), and with the `phobos` build feature
-(`--features phobos`). The compatibility rule and the pattern for two
+([Ares](ares.md), [NPatch](npatch.md)), and with [Phobos](phobos.md). The compatibility rule and the pattern for two
 extensions touching one native site are in
 [NPatch compatibility](npatch.md#cross-extension-compatibility).
 

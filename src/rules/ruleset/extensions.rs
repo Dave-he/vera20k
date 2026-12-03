@@ -8,13 +8,13 @@ use super::RuleSet;
 
 impl RuleSet {
     /// The optional computer-player policy read from `[VeraAI]`.
-    pub fn vera_ai(&self) -> &crate::rules::vera_ai::VeraAiPolicy {
-        &self.vera_ai
+    pub fn vera_ai_policy(&self) -> &crate::rules::vera_ai::VeraAiPolicy {
+        &self.vera_ai_policy
     }
 
     /// Replace the policy for a headless evaluation before the match begins.
-    pub fn set_vera_ai(&mut self, policy: crate::rules::vera_ai::VeraAiPolicy) {
-        self.vera_ai = policy;
+    pub fn set_vera_ai_policy(&mut self, policy: crate::rules::vera_ai::VeraAiPolicy) {
+        self.vera_ai_policy = policy;
     }
 
     /// Ares1003DB30/1003DB50. Both group labels and ordinary type IDs share
@@ -30,11 +30,26 @@ impl RuleSet {
 
     /// CollectSelectedIDs732D47 -> Ares10041990/10041A3F gates the
     /// DeploysInto/UndeploysInto seeds. A stock game keeps retail behavior.
+    ///
+    /// NPATCH (NPExt bug-fix changelog item 45, issue #2980) drops the seeds:
+    /// native `TypeSelect__BuildSeedTypeIDs @ 0x00732D10` adds each selected
+    /// type's counterpart (Type+0x404/+0x408), so T with an MCV selected also
+    /// gathers Construction Yards and the reverse. Ares's explicit key wins.
     pub fn type_select_uses_deploy(&self) -> bool {
         if self.ares {
             self.ares_global_controls.type_select_use_deploy()
         } else {
-            true
+            !self.npatch_fixes()
+        }
+    }
+
+    /// `[General] PrismSupportModifier=`, the percent each supporter adds:
+    /// native's compounded value, or NPATCH's retained one (issue #2928).
+    pub fn prism_support_modifier(&self) -> i32 {
+        if self.npatch_fixes() {
+            self.general.prism_support.npatch_modifier
+        } else {
+            self.general.prism_support.modifier
         }
     }
 

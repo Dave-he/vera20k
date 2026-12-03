@@ -15,9 +15,13 @@ def git(*args):
 
 
 def main():
+    # Fixture names follow the release tags, but a fork may only have the
+    # writer commits. Missing tags must not block other historical writers.
     commits = {
-        git("rev-parse", f"{tag}^{{commit}}"): tag
-        for tag in ("v0.3.8", "v0.3.9", "v0.4.0")
+        "9edbfe483ebe95be7eed137ff62d1a2e5c6716a0": "v0.3.8",
+        "e553406e413b5235c61e99b56d78f56f7a826c20": "v0.3.9",
+        "fee2773ca369dcd39715b2fd345f439ac11ee168": "v0.4.0",
+        "f0e5a0ebb2b250b745ed984232336af191f257d9": "v0.4.3",
     }
     commits["eb05f451e965337534a68d631a2217a242271b36"] = "main-eb05f451e"
     commits["41f140f93db4d28dcc5b8f4f4a839593bf8de787"] = "main-41f140f93"
@@ -39,6 +43,15 @@ def main():
     commits["b268ba798a3f24d88c14218f82a5222165f841f7"] = "main-b268ba798"
     commits["0b918d0535c0944b07c013b5921aec44b2c59228"] = "main-0b918d053"
     commits["65fe9a39c85b5e635f467a150ef28a36cee8b32c"] = "main-65fe9a39c"
+    commits["c3609b58aea0f0e261252dc89e6ec78c287073b8"] = "main-c3609b58a"
+    commits["a17a144ca3b40bedcb8b615a982f9f3b4a9c3d1b"] = "main-a17a144ca"
+    commits["1ec2905bba884f3accd844957f916f60e585cf72"] = "npatch-1ec2905bba"
+    commits["91a672bbb1532e356378546b066d19b8ae75acca"] = "main-91a672bbb"
+    commits["3d1927ff99c8b841c9a36a711231e0a4d66a9f74"] = "main-3d1927ff9"
+    commits["349f00abaeaa2703a3318f37bade2a3353ede111"] = "sparse-349f00aba"
+    commits["384dc4046077ae52ed7a62163fe5309a04950b8f"] = "main-384dc4046"
+    commits["272bc4f52b4ebbe655b737854b8a0dbff02c9a50"] = "storms-272bc4f52"
+    commits["96902ab33b64ab89151f3d4287c8c6456c44627c"] = "vera-ai-96902ab33"
     tag = commits.get(git("rev-parse", "HEAD"))
     if not tag or git("branch", "--show-current") or git("status", "--porcelain", "-uno"):
         raise SystemExit("Run in a clean, detached checkout of a listed fixture revision.")
@@ -77,6 +90,10 @@ def main():
         dispatch += (HERE / "alpha.rs").read_text(encoding="utf-8")
     else:
         dispatch += 'fn write_alpha(_: &std::path::Path) { panic!("alpha requires v0.4.0") }\n'
+    if tag == "main-a17a144ca":
+        dispatch += (HERE / "warp.rs").read_text(encoding="utf-8")
+    else:
+        dispatch += 'fn write_temporal(_: &std::path::Path) { panic!("temporal requires the warp-flag writer") }\n'
     (staged / "revision_cases.rs").write_text(dispatch, encoding="utf-8")
     (ROOT / "src/bin/snapshot-layout.rs").write_bytes((HERE / "main.rs").read_bytes())
 

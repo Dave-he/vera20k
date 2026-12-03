@@ -39,7 +39,7 @@
 use core::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 
 use crate::{
-    Cell, House, NO_HANDLE, NameKind, Order, Prop, Ref, Result, Status, Techno, check, sys,
+    Cell, House, NO_HANDLE, NameKind, Order, Prop, Ref, Result, Status, Techno, TypeRef, check, sys,
 };
 
 /// What a client module usually needs.
@@ -289,6 +289,14 @@ pub enum NodeKind {
     List = 5,
     Image = 6,
     Bar = 7,
+    /// Display properties attached to an object over the battlefield
+    /// (`Anchor`, `X`, `Y`, `Art`, `Label`, `Number`, `Tint`,
+    /// `TintIntensity`, `HideAnchor`); top level only.
+    Decoration = 8,
+    /// A point, line, circle and text at a cell, over the battlefield and
+    /// on the radar (`Anchor`, `Items`, `Width`, `Hold`, `Tint`, ...); top
+    /// level only.
+    MapMarker = 9,
 }
 
 /// The interface tree: finding, creating and removing nodes (RFC 10).
@@ -476,9 +484,11 @@ impl Client {
     }
 
     /// A standard player order for this player, built with [`Order`]'s
-    /// constructors and checked like player input. `Err(Refused)` unless the
-    /// room allows automation (`AutomationAllowed`) and within the rate
-    /// limits (RFC 6i).
+    /// constructors and checked like player input. Sent while handling a
+    /// `Click` on one of this module's nodes, a captured `MapClick` or a
+    /// `Hotkey`, one order per such input is the player's own input;
+    /// otherwise `Err(Refused)` unless the room allows automation
+    /// (`AutomationAllowed`) and within the rate limits (RFC 6i).
     pub fn order(order: &Order) -> Result<()> {
         let (words, len) = order.words()?;
         check(unsafe { sys::client_send_order(words.as_ptr().cast(), len as i32) })
@@ -568,6 +578,7 @@ impl Local {
     pub const FLASH_OBJECT: i32 = 6;
     pub const SHOW_MESSAGE: i32 = 7;
     pub const REGISTER_HOTKEY: i32 = 8;
+    pub const BEGIN_PLACEMENT: i32 = 9;
 
     /// Any client action with its parameters.
     pub fn run(kind: i32, target: i64, params: &sys::ActionParams) -> Result<()> {
@@ -638,6 +649,19 @@ impl Local {
     /// already has the chord: the hotkey exists, without a key.
     pub fn register_hotkey(name: &str, chord: &str) -> Result<()> {
         Self::with_text(Self::REGISTER_HOTKEY, NO_HANDLE, name, chord.as_bytes(), 0)
+    }
+
+    /// Enters the game's own placement for this player's ready building of
+    /// type `kind`, as clicking its cameo does: the cursor, the foundation
+    /// preview and the placement checks are the game's. Its end arrives as
+    /// [`ClientEvent::PlacementEnded`]. `Err(Refused)` when that building is
+    /// not ready, `Err(NotFound)` for a type that is not a building.
+    pub fn begin_placement(kind: TypeRef) -> Result<()> {
+        let params = sys::ActionParams {
+            id: kind.id(),
+            ..Default::default()
+        };
+        Self::run(Self::BEGIN_PLACEMENT, NO_HANDLE, &params)
     }
 }
 
@@ -741,6 +765,35 @@ impl Storage {
     }
 }
 
+// ------------------------------------------------------------ Status bars
+
+/// Status templates over the battlefield (`client_status`): bars, pip rows,
+/// icons and numbers at every object this player sees, in the keys of a
+/// `veraui.ini` `[VeraStatus.<name>]` section (docs/wasm-modules/status-templates.md).
+pub struct StatusTemplates;
+
+impl StatusTemplates {
+    /// Registers `template` (its keys, `Name=` first), replacing this
+    /// module's one of the same name. `Err(Refused)` when a key does not
+    /// parse or is over a limit; the console says why.
+    pub fn set(template: &str) -> Result<()> {
+        check(unsafe { sys::client_status(template.as_ptr(), template.len() as i32) })
+    }
+
+    /// Removes this module's template `name` (at most 64 bytes;
+    /// `Err(Refused)` for a longer one).
+    pub fn remove(name: &str) -> Result<()> {
+        const PREFIX: &[u8] = b"Name=";
+        let mut text = [0u8; PREFIX.len() + 64];
+        let Some(end) = PREFIX.len().checked_add(name.len()).filter(|&end| end <= text.len()) else {
+            return Err(Status::Refused);
+        };
+        text[..PREFIX.len()].copy_from_slice(PREFIX);
+        text[PREFIX.len()..end].copy_from_slice(name.as_bytes());
+        check(unsafe { sys::client_status(text.as_ptr(), end as i32) })
+    }
+}
+
 // ------------------------------------------------------------------- Events
 
 /// Client event kinds (appendix 4.6).
@@ -766,6 +819,9 @@ pub enum ClientEvent {
     /// One of this player's simulation events:
     /// [`ClientEventRecord::sim_event`].
     SimEvent = 7,
+    /// The building placement ended: `id` its type ID, `value` 1 when a
+    /// cell was clicked for it, 0 when it was cancelled.
+    PlacementEnded = 8,
 }
 
 /// One client event and its payload, borrowed together for this callback.

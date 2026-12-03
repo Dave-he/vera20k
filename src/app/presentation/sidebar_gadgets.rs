@@ -7,7 +7,6 @@
 //! tabs 0 and 1, and ShapeButton StartFlashing 69DFC0 has no other live caller.
 //! Phase, catch-up and gadget state belong to `SidebarGadgetState`.
 
-use crate::app::frontend::state::FrontendState;
 use crate::app::input::commands::preferred_local_owner_name;
 use crate::app::match_runtime::state::MatchState;
 use crate::sim::intern::InternedId;
@@ -49,16 +48,21 @@ pub(crate) fn exit_sell_mode_without_buildings(
     }
 }
 
-/// How many times Sidebar Action 6A7780 runs on this pass, for the per-visit
-/// work it drives: StripClass::AI's scroll step and tab poll, FlashAI 69E010
-/// (6A7A8C), PowerClass AnimationTick
-/// 63FEA0 (its only call, 6A7B0A) and, through TabClass::Action 6D099D,
-/// CreditsClass::AI 4A2600. GScreen Input 4F4320 reaches it, behind the gates
-/// of `RuntimePassDecision::sidebar_action`. Main_Tick polls Input once per
-/// frame (55D8AB); in g_GameMode 0 and 5 that is all, since ThrottleFrame
-/// skips its spin (55E1A5..55E1B6). The network modes' spin also polls Input,
-/// then draws a picture, while more than 10 ms of the frame remain
-/// (55E23A..55E271): one VERA pass stands for that poll.
+/// How many times the Sidebar Action 6A7780 clocks run on this pass, for the
+/// per-visit work they drive: StripClass::AI's scroll step and tab poll,
+/// FlashAI 69E010 (6A7A8C), PowerClass AnimationTick 63FEA0 (its only call,
+/// 6A7B0A) and, through TabClass::Action 6D099D, CreditsClass::AI 4A2600.
+///
+/// VERA keeps these UI clocks in step with the world: a deactivated window
+/// does not stop them (unlike gamemd's `A8ED80`-gated GScreen Input poll at
+/// 55D8AB). Only an offline focus
+/// freeze, a menu, a scenario pause or a Wait_For_Players dialog stops them,
+/// through `RuntimePassDecision::sidebar_action`. In g_GameMode 0 and 5
+/// Main_Tick polls Input once per frame (55D8AB) because ThrottleFrame skips
+/// its spin (55E1A5..55E1B6); the network modes' spin also polls Input while
+/// more than 10 ms of the frame remain (55E23A..55E271). One VERA pass stands
+/// for that poll. Offline the single-player world supplies one tick per frame,
+/// so `tick - last_tick` visits the clocks once per simulated frame.
 pub(crate) fn sidebar_action_visits(
     sidebar_action: bool,
     single_player: bool,
@@ -100,8 +104,9 @@ pub(crate) fn current_sidebar_action_visits(match_state: &MatchState, sidebar_ac
 /// ([`sidebar_action_visits`]); the view is rebuilt from the moved row by the
 /// pass's republish that follows.
 pub(crate) fn update_sidebar_gadget_state(
-    frontend: &FrontendState,
     match_state: &mut MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
     visits: u64,
 ) {
     // TabClass::ReceiveNotice @ 0x006D1770 (the planning notice sink) turns the
@@ -125,7 +130,9 @@ pub(crate) fn update_sidebar_gadget_state(
     else {
         return;
     };
-    let Some(rules) = crate::app::state::active_rules(frontend, match_state) else {
+    let Some(rules) =
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime)
+    else {
         return;
     };
     let Some(owner) = preferred_local_owner_name(match_state) else {

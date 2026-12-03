@@ -57,18 +57,25 @@ simulation, session and network command owners.
 
 ## Feature docs
 
+- [Replay to video](replay-video.md): render a recorded match to an MP4 with the real game renderer and ffmpeg.
 - [Campaign manifests](campaign-manifest.md) covers stages, roles, carry-over, local checks and room setup.
 - [Auto Repair](auto-repair.md): tick it in Options and your damaged buildings start repairing by themselves.
+- [Campaign game speed](campaign-game-speed.md): Game Controls shows Game Speed in every campaign mission, and Restart and the next mission keep the speed you played at.
 - [Autosave](autosave.md): `[VERA] AutosaveMinutes=` saves an offline match every few minutes.
+- [Save compression](save-compression.md): `[VERA] SaveCompression=` compresses new saves while the Load page still reads their header.
+- [Movie subtitles](movie-subtitles.md): the fixed CJK glyph clipping, the `[VERA] MovieSubtitleOutline=` option and the offline `subtitle-preview` renderer.
 - [Colour-vision filter](color-vision-config.md): the `[VERA] ColorVisionMode=` whole-viewport daltonization option.
+- [Widescreen pictures](widescreen.md): a mod's or a player's own pictures for the `[VERA] WideMainMenu=` menus, score pages and loading screens.
 - [HD art](hd-art.md): the `[VERA] HdArt=` switch, AI-upscaled art over the wheel-zoomed battlefield and an HD sidebar (Page Up flips it).
+- [Opus sounds and music](opus-audio.md): a `<name>.opus` file plays in place of a sound, a music track or a taunt.
 - [End-game screens](ini-end-game-screens.md): the verdict card, its theme and the score page's own art.
 - [Ferry order](ferry.md): press J and click a drop spot to have a transport carry units there and come back for more.
 - [Formation line](formation-line.md): hold F and drag with the left button to line a group up along a drawn line.
 - [Health-strip modes](health-bars.md): the `[VERA] HealthBars=` client option.
-- [RA2 Mode](ra2-mode.md): tick it in Options to play original Red Alert 2 from the next start.
+- [RA2 Mode](ra2-mode.md): switch between original Red Alert 2 and Yuri’s Revenge.
 - [Lobby player colours](skirmish-colors.md): the thirty colours a lobby lists, and `[SkirmishColors]` for a mod's own.
 - [Interface layout](interface-layout.md): `veraui.ini`, a mod's own places for the sidebar, the command bar and the sidebar's parts.
+- [VERA AI](vera-ai.md): the stronger computer opponent skirmish and online matches play, and the Options box that brings back the original game's AI.
 - [Computer players pick the nearest enemy](ai-nearest-enemy.md): the `[General] AINearestEnemy=` rules key that stops every computer player in a free-for-all from choosing the human as its enemy.
 - [Jumpjets land beside a taken cell](jumpjet-land-nearby.md): the `[JumpjetControls] LandNearby=` rules key that sends a Nighthawk refused its landing cell to the nearest clear one.
 - [Smooth Jumpjet facing](jumpjet-smooth-facing.md): the `[JumpjetControls] SmoothFacing=` rules key that stops a Nighthawk's body snapping at take-off and unload.
@@ -79,7 +86,7 @@ simulation, session and network command owners.
 - [Primary rotation](primary-rotation.md): select several factories and press I to have them take turns being the primary.
 - [Random map Extras](random-map-extras.md): share codes, presets and choices that add to a generated map, and `RMGMD.INI [Extras]` for a mod's own.
 - [External launches](spawn.md): `vera20k --probe` and `--generate-map`, which a launcher runs before a `-SPAWN` match, and the browser's `probe()` and `generate_map()`.
-- [Relation colours](relation-colours.md): press Alt+A to draw your side blue, your allies green and your enemies red.
+- [Relation colours](relation-colours.md): press Alt+A to draw your side blue, your allies green and your enemies red, or Alt+T to give each enemy team a colour of its own.
 - [Shared goal field](shared-goal-field.md): the `[VERA] SharedGoalField=` rules key that gives the units of a mass order one reverse search for their common goal.
 - [SHP building turrets](ini-shp-turret-anims.md): the rules keys for a building turret drawn as a 32-frame animation.
 - [Sidebar build-list columns](sidebar-columns.md): the Options list that lays three to five build pictures a row inside the sidebar's own width.
@@ -87,9 +94,11 @@ simulation, session and network command owners.
 - [VERA's own computer player](vera-ai.md): the `[VeraAI]` rules section that gives the computer houses their own tactics, and the trainer that measures them.
 - [Terrain deformation](terrain-deformation.md): the skirmish Game Options box that lets explosions dent the ground and nukes leave craters.
 - [Superweapon Limit](superweapon-limit.md): the skirmish Game Options slider that allows up to 20 of each superweapon, each charging its own shot, and the `SuperWeaponPerBuilding=` key.
+- [No Harvester Auto-Attack](no-harvester-auto-attack.md): the Game Options box that stops units choosing harvesters as targets by themselves, while harvesters still take damage.
 - [Tiberian Sun ice](ts-ice.md): Ice Lake, the bundled ice tiles for snow maps, and Firestorm's ice mechanics.
 - [Stock rules retail leaves off](dormant-stock-rules.md): `Assaulter=`, `CanDetonateTimeBomb=` and other gamemd keys only a mod or map switches on.
 - [Tiberian Sun Ion Cannon](ts-ion-cannon.md): `Type=IonCannon`, the Tiberian Sun superweapon that fires an ion blast at a cell, which a mod or map switches on by listing it.
+- [Concurrent Lightning Storms](lightning-storm-concurrency.md): `[General] LightningStormMaxConcurrent=`, which lets a mod or map run several storms at once; without it the retail one-storm game plays on.
 - [Tiberian Sun limpets](ts-limpets.md): `LimpetFactor=`, `AV=`, `IsLimpetMine=` and `IsLimpetDrone=`, Firestorm's limpet mines that slow a vehicle and let its attacker see through it.
 - [Tiberian Sun debris sounds](ts-anim-sounds.md): the `BounceSound=` and `ExpireSound=` keys Yuri's Revenge dropped, for bouncing debris and `[VoxelAnims]`.
 - [Tiberian Sun webs](ts-webs.md): Firestorm's `Webby=` warheads, which pin infantry in place, with `IsWebImmune=` and the `Struggle` sequence.

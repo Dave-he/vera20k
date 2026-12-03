@@ -1,319 +1,458 @@
-//! VERA's HD art voxels: the unit atlas's twice-resolution pictures drawn
-//! over the wheel-zoomed world.
+//! HD pictures of voxel units: one picture for each of the 32 headings.
 //!
-//! VERA-only presentation extension (HD art (`[VERA] HdArt=`, `render::hd_switch`), off by default), the
-//! voxel side of [`super::hd_art`]. With it on, every voxel picture the unit
-//! atlas rasterizes also gets a picture at twice the resolution from the
-//! same native stores ([`super::vxl_raster::VxlHd`]), on a twice-size page
-//! ([`super::unit_atlas::UnitAtlas::hd_page`]). When the wheel zoom
-//! magnifies the world, this pass replaces the pixels of the zoomed copy that
-//! the native world still shows as a picture's own colour with the HD
-//! picture's (`hd_voxel.wgsl`). The native world and its draws are
-//! unchanged; nothing reaches `sim/`, a save, a replay or the network.
+//! VERA-only presentation extension, part of HD art (`render::hd_switch`,
+//! docs/hd-art.md "Voxel pictures"). While the camera zooms in with HD art
+//! on, a level voxel body is drawn from the pack's `voxels/<hash>.png` in
+//! place of its voxel raster, and the turret and barrel on it from one
+//! picture of both (`app::presentation::instances::hd_units`). The
+//! simulation, the shadow, the light and the depth stay the voxel's. A
+//! tilted unit keeps its voxel rasters, as does every unit until all its
+//! pictures are ready.
+//!
+//! The picture is an APNG (or animated WebP) of [`HEADINGS`] frames at
+//! [`SCALE`] pixels a game pixel, its centre on the voxel's draw point, with
+//! an optional `<hash>.mask.png` as a declared picture's
+//! (`render::picture_atlas`: red marks house colour). The hash is FNV-1a 64
+//! of the VXL file, or of the turret's and then the barrel's, so a picture
+//! only replaces the model it was drawn for.
+//! One reader thread opens the files and finds each frame's drawn rectangle;
+//! the frames then stream onto HD pages of the sprite atlas as declared
+//! pictures' do (`render::picture_stream`), in a pool of their own. Nothing
+//! reaches `sim/`.
 
-use bytemuck::{Pod, Zeroable};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// One HD voxel draw: a unit atlas piece placed in the native composition.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
-pub(crate) struct HdVoxelDraw {
-    pub origin: [f32; 2],
-    pub size: [f32; 2],
-    pub uv_origin: [f32; 2],
-    pub uv_size: [f32; 2],
-    pub remap_row: u32,
-    pub source_palette: u32,
+use smol_str::SmolStr;
+
+use super::batch::BatchRenderer;
+use super::picture_atlas::{
+    GamePictureFrames, HdSource, PICTURE_HOUSE, PictureBytes, PictureFile, PictureFrameId,
+};
+use super::picture_stream::PictureStream;
+use super::sprite_atlas::{ShpPaletteContext, ShpSpriteEntry, ShpSpriteKey, SpriteAtlasPage};
+use crate::assets::mix_archive::SharedBytes;
+use crate::assets::picture_file::PictureHeader;
+use crate::rules::house_colors::HouseColorIndex;
+
+/// The voxel facing steps (`vxl_raster::voxel_facing_step`), and the frames
+/// of a picture.
+pub(crate) const HEADINGS: usize = 32;
+
+/// A picture's pixels per game pixel on each axis.
+const SCALE: u32 = 4;
+
+/// A picture's game pixels per side at most.
+const MAX_SIDE: u32 = 256;
+
+/// An HD page's mip levels: 4x and 2x. The pictures draw only above zoom 1,
+/// where a target pixel spans at most two texels of the 2x level, so linear
+/// filtering still reads them all. With the 1x level of a declared picture's
+/// pages, the zooms just above 1 would magnify that level and look blurred.
+const PAGE_LEVELS: u32 = 2;
+
+/// The HD pages' byte budget, about two models a page.
+const PAGE_BUDGET: u64 = 512 << 20;
+
+/// The picture frame of voxel facing `step`: frame 0 points up the screen
+/// and each next one is a step clockwise. Facing step 0 (north) points to
+/// the upper right, four steps after up.
+fn frame_of_step(step: u8) -> usize {
+    (usize::from(step) + 4) % HEADINGS
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Params {
-    frame: [f32; 4],
+/// The VXL images one picture stands for, without the extension: a body, or
+/// a turret and its barrel; the second is empty without one.
+pub(crate) type Parts = [SmolStr; 2];
+
+/// FNV-1a 64 of the bytes of VXL `files`, one after another.
+fn vxl_hash<'a>(files: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    files
+        .into_iter()
+        .flatten()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
 }
 
-/// The draws of one atlas page.
-pub(crate) struct HdVoxelPage<'a> {
-    pub native: &'a wgpu::TextureView,
-    pub hd: &'a wgpu::TextureView,
-    pub draws: Vec<HdVoxelDraw>,
+/// A model's picture as the reader found it: its file, and each frame's
+/// drawn rectangle (origin, size) in game pixels, None for an empty one.
+struct Found {
+    source: HdSource,
+    frames: Vec<Option<([u32; 2], [u32; 2])>>,
 }
 
-pub(crate) struct HdVoxelPass {
-    layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
-    shader: wgpu::ShaderModule,
-    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    uniform: wgpu::Buffer,
-    instances: wgpu::Buffer,
-    instance_capacity: usize,
+/// One finished look: the VXL images, their picture's name, and what was
+/// found (None without a usable picture).
+struct Looked {
+    parts: Parts,
+    name: String,
+    found: Option<Found>,
 }
 
-fn shader_source() -> String {
-    format!(
-        "{}\n{}",
-        super::webgl::srgb_wgsl(),
-        include_str!("hd_voxel.wgsl")
-    )
+/// Look for the picture of VXL images `parts`, whose files are `files`, in
+/// `dir`.
+fn look(dir: &Path, parts: Parts, files: &[SharedBytes]) -> Looked {
+    let name = format!("{:016x}", vxl_hash(files.iter().map(|file| &**file)));
+    let images = parts.join(" ");
+    let images = images.trim_end();
+    let found = match read(dir, &name) {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => {
+            log::info!("HD art: no picture of {images} (voxels/{name}.png)");
+            None
+        }
+        Err(problem) => {
+            log::warn!("HD art: voxels/{name}.png ({images}) is not used: {problem}");
+            None
+        }
+    };
+    Looked { parts, name, found }
 }
 
-impl HdVoxelPass {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::VERTEX,
-            ty,
-            count: None,
-        };
-        let tex = |sample_type| wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let unfiltered = wgpu::TextureSampleType::Float { filterable: false };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("HD voxels"),
-            entries: &[
-                entry(0, tex(unfiltered)),
-                entry(1, tex(wgpu::TextureSampleType::Uint)),
-                entry(2, tex(wgpu::TextureSampleType::Uint)),
-                entry(3, tex(unfiltered)),
-                entry(4, tex(unfiltered)),
-                entry(
-                    5,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("HD voxels"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HD voxels"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("HD voxels params"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let instance_capacity = 256;
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("HD voxel draws"),
-            size: (instance_capacity * std::mem::size_of::<HdVoxelDraw>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+/// Picture `name` in `dir`; None when there is none.
+fn read(dir: &Path, name: &str) -> Result<Option<Found>, String> {
+    let file = |stem: &str| -> Option<SharedBytes> {
+        ["png", "webp"].iter().find_map(|extension| {
+            let bytes = std::fs::read(dir.join(format!("{stem}.{extension}"))).ok()?;
+            Some(Arc::<[u8]>::from(bytes).into())
+        })
+    };
+    let Some(picture) = file(name) else {
+        return Ok(None);
+    };
+    let header = PictureHeader::read(&picture).map_err(|error| error.to_string())?;
+    let size = [header.width, header.height];
+    let canvas = size.map(|side| side / SCALE);
+    if header.frames as usize != HEADINGS
+        || canvas.map(|side| side * SCALE) != size
+        || canvas.iter().any(|&side| side == 0 || side > MAX_SIDE)
+    {
+        return Err(format!(
+            "{}x{} with {} frames; it must have {HEADINGS}, its sides multiples of {SCALE} up to {}",
+            size[0],
+            size[1],
+            header.frames,
+            MAX_SIDE * SCALE
+        ));
+    }
+    let bytes = PictureBytes {
+        picture,
+        mask: file(&format!("{name}.mask")),
+    };
+    let frames = GamePictureFrames::stream(bytes, Some(canvas)).map_err(|e| e.to_string())?;
+    let Some(source) = frames.hd_source() else {
+        return Ok(None);
+    };
+    let frames = (0..HEADINGS).map(|frame| frames.drawn_rect(frame));
+    Ok(Some(Found {
+        source,
+        frames: frames.collect(),
+    }))
+}
+
+/// A thread that looks for pictures. Dropping it ends the thread once its
+/// current picture is read.
+struct Reader {
+    jobs: Sender<(Parts, Vec<SharedBytes>)>,
+    finished: Receiver<Looked>,
+}
+
+impl Reader {
+    /// None where no thread runs (a browser build, or a failed spawn).
+    fn spawn(dir: &Path) -> Option<Self> {
+        let (jobs, queue) = channel::<(Parts, Vec<SharedBytes>)>();
+        let (sender, finished) = channel();
+        let dir = dir.to_owned();
+        std::thread::Builder::new()
+            .name("HD voxel reader".to_owned())
+            .spawn(move || {
+                while let Ok((parts, files)) = queue.recv() {
+                    if sender.send(look(&dir, parts, &files)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { jobs, finished })
+    }
+}
+
+/// The pack's voxel pictures a match has drawn. Owned by the sprite atlas,
+/// whose pages they stream onto.
+pub(crate) struct HdVoxels {
+    dir: PathBuf,
+    /// VXL images → their model in `models`; None while it is being looked
+    /// for and when it has no picture.
+    parts: HashMap<Parts, Option<usize>>,
+    /// Each model's frame keys, None for an empty frame.
+    models: Vec<Vec<Option<ShpSpriteKey>>>,
+    /// Images drawn and not yet looked for.
+    demand: Mutex<HashSet<Parts>>,
+    reader: Option<Mutex<Reader>>,
+    /// Each key's placement; only its HD entry in `stream` is ever drawn.
+    entries: HashMap<ShpSpriteKey, ShpSpriteEntry>,
+    stream: PictureStream,
+    active: bool,
+}
+
+impl HdVoxels {
+    /// The pack's pictures, or None for a pack without a `voxels` folder.
+    pub(crate) fn open() -> Option<Self> {
+        let dir = super::hd_art::pack_subdir("voxels").filter(|dir| dir.is_dir())?;
+        Some(Self::new(dir))
+    }
+
+    fn new(dir: PathBuf) -> Self {
         Self {
-            layout,
-            pipeline_layout,
-            shader,
-            pipeline: None,
-            uniform,
-            instances,
-            instance_capacity,
+            dir,
+            parts: HashMap::new(),
+            models: Vec::new(),
+            demand: Mutex::default(),
+            reader: None,
+            entries: HashMap::new(),
+            stream: PictureStream::with_limits(PAGE_BUDGET, PAGE_LEVELS),
+            active: false,
         }
     }
 
-    /// Draw `pages` into `target` (the zoomed frame, `scale` frame pixels per
-    /// native pixel) over `scissor`, reading the native `composition` and
-    /// the voxel palette and house ramp.
+    /// The pictures of VXL images `parts` while they are drawn, for
+    /// [`Self::entry`]; images not looked for yet are remembered for the
+    /// next [`Self::frame`].
+    pub(crate) fn model(&self, parts: Parts) -> Option<usize> {
+        if !self.active {
+            return None;
+        }
+        if let Some(model) = self.parts.get(&parts) {
+            return *model;
+        }
+        self.demand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(parts);
+        None
+    }
+
+    /// `model`'s picture at voxel facing `step` in `house`'s colour, once it
+    /// is on an HD page: placed from the voxel's draw point.
+    pub(crate) fn entry(
+        &self,
+        model: usize,
+        step: u8,
+        house: HouseColorIndex,
+    ) -> Option<ShpSpriteEntry> {
+        let key = self.models.get(model)?.get(frame_of_step(step))?.as_ref()?;
+        Some(ShpSpriteEntry {
+            source_palette: PICTURE_HOUSE | u32::from(house.0),
+            ..*self.stream.entry(key)?
+        })
+    }
+
+    /// The frame's hook, before the world's instances are built: while `on`,
+    /// look for the pictures of the images drawn since the last call (`vxl`
+    /// gives an image's VXL file), take the finished looks and stream their
+    /// frames onto HD pages (`pages` and `picture_pages` are the atlas's).
+    /// Returns whether a picture was added.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode(
+    pub(crate) fn frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
-        composition: &wgpu::Texture,
-        palette: &wgpu::TextureView,
-        house_ramp: &wgpu::TextureView,
-        scale: f32,
-        scissor: [u32; 4],
-        pages: &[HdVoxelPage<'_>],
-        debug: bool,
-    ) {
-        let total: usize = pages.iter().map(|page| page.draws.len()).sum();
-        if total == 0 || scissor[2] == 0 || scissor[3] == 0 {
-            return;
-        }
-        let size = target.size();
-        let right = (scissor[0] + scissor[2]).min(size.width);
-        let bottom = (scissor[1] + scissor[3]).min(size.height);
-        if right <= scissor[0] || bottom <= scissor[1] {
-            return;
-        }
-        let format = target.format();
-        if self
-            .pipeline
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != format)
-        {
-            self.pipeline = Some((
-                format,
-                create_pipeline(device, &self.pipeline_layout, &self.shader, format),
-            ));
-        }
-        if total > self.instance_capacity {
-            self.instance_capacity = total.next_power_of_two();
-            self.instances = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("HD voxel draws"),
-                size: (self.instance_capacity * std::mem::size_of::<HdVoxelDraw>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        let all: Vec<HdVoxelDraw> = pages
-            .iter()
-            .flat_map(|page| page.draws.iter().copied())
-            .collect();
-        queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&all));
-        let params = Params {
-            frame: [
-                size.width as f32,
-                size.height as f32,
-                scale,
-                if debug { 1.0 } else { 0.0 },
-            ],
-        };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
-        let composition = composition.create_view(&Default::default());
-        let groups: Vec<wgpu::BindGroup> = pages
-            .iter()
-            .map(|page| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("HD voxels"),
-                    layout: &self.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&composition),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(page.native),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(page.hd),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(palette),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(house_ramp),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: self.uniform.as_entire_binding(),
-                        },
-                    ],
-                })
-            })
-            .collect();
-        let target_view = target.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("HD voxels"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_scissor_rect(
-            scissor[0],
-            scissor[1],
-            right - scissor[0],
-            bottom - scissor[1],
-        );
-        pass.set_pipeline(&self.pipeline.as_ref().expect("pipeline").1);
-        pass.set_vertex_buffer(0, self.instances.slice(..));
-        let mut first = 0u32;
-        for (page, group) in pages.iter().zip(&groups) {
-            let count = page.draws.len() as u32;
-            if count > 0 {
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..4, first..first + count);
+        batch: &BatchRenderer,
+        pages: &mut Vec<SpriteAtlasPage>,
+        picture_pages: &mut HashSet<usize>,
+        camera_zoom: f32,
+        on: bool,
+        vxl: impl Fn(&str) -> Option<SharedBytes>,
+    ) -> bool {
+        self.active = on;
+        let mut added = false;
+        if on {
+            let max_side = device.limits().max_texture_dimension_2d;
+            for looked in self.look_for_demand(vxl) {
+                added |= self.add(looked, max_side);
             }
-            first += count;
         }
+        let zoom = if on { camera_zoom } else { 1.0 };
+        self.stream.frame(
+            device,
+            queue,
+            batch,
+            pages,
+            picture_pages,
+            &self.entries,
+            zoom,
+        );
+        added
     }
-}
 
-fn create_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    let attributes = wgpu::vertex_attr_array![
-        0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Uint32, 5 => Uint32
-    ];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("HD voxels"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<HdVoxelDraw>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &attributes,
-            })],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    /// Hand the images drawn since the last call to the reader; the looks
+    /// finished since then. A capture looks at once (`hd_art::read_at_once`).
+    fn look_for_demand(&mut self, vxl: impl Fn(&str) -> Option<SharedBytes>) -> Vec<Looked> {
+        let demand =
+            std::mem::take(&mut *self.demand.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut finished = Vec::new();
+        for parts in demand {
+            if self.parts.contains_key(&parts) {
+                continue;
+            }
+            self.parts.insert(parts.clone(), None);
+            let images = parts.iter().filter(|image| !image.is_empty());
+            let Some(files) = images.map(|image| vxl(image)).collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            if super::hd_art::read_at_once() {
+                finished.push(look(&self.dir, parts, &files));
+                continue;
+            }
+            if self.reader.is_none() {
+                self.reader = Reader::spawn(&self.dir).map(Mutex::new);
+            }
+            if let Some(reader) = &mut self.reader {
+                let reader = reader.get_mut().unwrap_or_else(PoisonError::into_inner);
+                let _ = reader.jobs.send((parts, files));
+            }
+        }
+        if let Some(reader) = &mut self.reader {
+            let reader = reader.get_mut().unwrap_or_else(PoisonError::into_inner);
+            finished.extend(reader.finished.try_iter());
+        }
+        finished
+    }
+
+    /// Take a finished look; whether it found a picture.
+    fn add(&mut self, looked: Looked, max_side: u32) -> bool {
+        let Some(found) = looked.found else {
+            return false;
+        };
+        let canvas = found.source.canvas;
+        let file: PictureFile = (
+            format!("voxels/{}", looked.name),
+            Some(canvas.map(|side| side as i32)),
+        );
+        self.stream
+            .add_whole_file(file.clone(), found.source, max_side);
+        let mut keys = Vec::with_capacity(HEADINGS);
+        for (frame, drawn) in found.frames.into_iter().enumerate() {
+            let Some((origin, size)) = drawn else {
+                keys.push(None);
+                continue;
+            };
+            let id = PictureFrameId {
+                file: file.0.clone(),
+                size: file.1,
+                frame,
+                deferred: true,
+            };
+            let key = ShpSpriteKey {
+                palette_context: ShpPaletteContext::GlobalAnim,
+                type_id: looked.name.as_str().into(),
+                facing: 0,
+                frame: frame as u16,
+                house_color: HouseColorIndex(0),
+            };
+            let entry = ShpSpriteEntry {
+                uv_origin: [0.0; 2],
+                uv_size: [0.0; 2],
+                pixel_size: size.map(|side| side as f32),
+                offset_x: origin[0] as f32 - (canvas[0] / 2) as f32,
+                offset_y: origin[1] as f32 - (canvas[1] / 2) as f32,
+                canvas_rect: [0.0; 4],
+                extended: false,
+                page: 0,
+                source_palette: PICTURE_HOUSE,
+            };
+            self.stream.add_frame(&id, origin, size);
+            self.stream.add_key(&key, &id, &entry);
+            self.entries.insert(key.clone(), entry);
+            keys.push(Some(key));
+        }
+        self.parts.insert(looked.parts, Some(self.models.len()));
+        self.models.push(keys);
+        true
+    }
 }
 
 #[cfg(all(test, tests_render_a_r))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn hd_voxel_shader_parses_and_validates() {
-        use wgpu::naga;
+    fn parts(body: &str) -> Parts {
+        [body.into(), SmolStr::default()]
+    }
 
-        let source = shader_source();
-        let module = naga::front::wgsl::parse_str(&source).expect("the HD voxel shader parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .expect("the HD voxel shader validates");
+    fn file(bytes: &[u8]) -> SharedBytes {
+        Arc::<[u8]>::from(bytes).into()
+    }
+
+    /// An 8x8 game pixel picture whose frame n draws game pixel (n % 8, 0).
+    fn write_picture(dir: &Path, vxl: &[u8], frames: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        let frames: Vec<Vec<u8>> = (0..frames)
+            .map(|frame| {
+                let mut rgba = vec![0; 32 * 32 * 4];
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let at = (y * 32 + (frame % 8) * 4 + x) * 4;
+                        rgba[at..at + 4].copy_from_slice(&[frame as u8, 9, 9, 255]);
+                    }
+                }
+                rgba
+            })
+            .collect();
+        let bytes = crate::assets::picture_file::encode_frames(32, 32, &frames).unwrap();
+        std::fs::write(dir.join(format!("{:016x}.png", vxl_hash([vxl]))), bytes).unwrap();
+    }
+
+    /// A model's picture is the one named by its VXL file's hash, with one
+    /// frame a heading, each placed from the middle of the picture; another
+    /// VXL finds none, and a picture with other frames is refused.
+    #[test]
+    fn a_picture_belongs_to_one_vxl_and_has_a_frame_a_heading() {
+        let dir = std::env::temp_dir().join(format!("vera-hd-voxel-{}", std::process::id()));
+        write_picture(&dir, b"a tank", HEADINGS);
+        write_picture(&dir, b"eight", 8);
+
+        let look = |image, vxl: &[&[u8]]| {
+            let files: Vec<_> = vxl.iter().map(|&vxl| file(vxl)).collect();
+            super::look(&dir, parts(image), &files)
+        };
+        assert!(look("OTHER", &[b"another"]).found.is_none());
+        assert!(look("EIGHT", &[b"eight"]).found.is_none());
+        // A turret and its barrel are named by both files, in that order.
+        assert!(look("GUN", &[b"a ", b"tank"]).found.is_some());
+        assert!(look("GUN", &[b"a "]).found.is_none());
+        assert!(look("GUN", &[b"tank", b"a "]).found.is_none());
+        let mut voxels = HdVoxels::new(dir.clone());
+        assert!(voxels.add(look("TANK", &[b"a tank"]), 2048));
+        voxels.active = true;
+        assert_eq!(voxels.model(parts("TANK")), Some(0));
+        // Step 28 points up the screen, step 0 (north) to the upper right.
+        for (step, frame) in [(28, 0), (0, 4), (27, 31)] {
+            let key = voxels.models[0][frame_of_step(step)].as_ref().unwrap();
+            assert_eq!(key.frame, frame);
+        }
+        let key = voxels.models[0][frame_of_step(0)].as_ref().unwrap();
+        let entry = voxels.entries[key];
+        assert_eq!([entry.offset_x, entry.offset_y], [0.0, -4.0]);
+        assert_eq!(entry.pixel_size, [1.0, 1.0]);
+        // Not on a page yet: the voxel draws.
+        assert!(voxels.entry(0, 0, HouseColorIndex(3)).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The pages end at the 2x level, so no zoom above 1 magnifies a level
+    /// of game pixels; a declared picture's pages keep theirs.
+    #[test]
+    fn the_pages_have_no_game_pixel_level() {
+        let voxels = HdVoxels::new(PathBuf::from("none"));
+        assert_eq!(SCALE >> (voxels.stream.levels(SCALE) - 1), 2);
+        let pictures = PictureStream::default();
+        assert_eq!(
+            pictures.levels(SCALE),
+            super::super::picture_atlas::page_levels(SCALE)
+        );
     }
 }

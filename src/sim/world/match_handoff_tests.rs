@@ -6,13 +6,14 @@
 //! presentation anims, as gamemd keeps them in Display and Logic.
 
 use super::*;
+use crate::sim::anim_class::effect_anims_presented;
 
 #[test]
 fn the_handoff_separates_the_turn_streams_and_presents_the_effect_anims() {
     let mut simulation = Simulation::new();
     assert!(!simulation.turn_streams_separate());
-    assert!(!simulation.effect_anims_presented());
+    assert!(!effect_anims_presented(&simulation.effect_anims));
     simulation.begin_match_handoff();
     assert!(simulation.turn_streams_separate());
-    assert!(simulation.effect_anims_presented());
+    assert!(effect_anims_presented(&simulation.effect_anims));
 }

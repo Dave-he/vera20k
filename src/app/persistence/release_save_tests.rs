@@ -7,8 +7,8 @@ use crate::rules::ini_parser::IniFile;
 use crate::sim::scenario_session::ScenarioGameMode;
 use crate::sim::snapshot::scenario_resources::SavedScenarioResourcesRef;
 
-// One libtest case per release so a broken old reader does not hide failures
-// for later releases. The newest fixture also identifies the current writer.
+// One libtest case per historical writer so a broken old reader does not hide
+// failures for later writers.
 macro_rules! released_saves {
     ($( $case:ident: $tag:literal, $layout:literal, $mode:ident; )+) => {
         const RELEASES: &[&str] = &[$($tag),+];
@@ -47,6 +47,16 @@ released_saves! {
     main_b268ba798: "main-b268ba798", 0xC66C_E753, Skirmish;
     main_0b918d053: "main-0b918d053", 0x9909_B4E7, Skirmish;
     main_65fe9a39c: "main-65fe9a39c", 0x9C7B_999C, Skirmish;
+    main_c3609b58a: "main-c3609b58a", 0xD5A9_6CCA, Skirmish;
+    main_a17a144ca: "main-a17a144ca", 0xC0BB_86C8, Skirmish;
+    npatch_1ec2905bba: "npatch-1ec2905bba", 0xC347_5E7D, Skirmish;
+    v0_4_3: "v0.4.3", 0xC347_5E7D, Skirmish;
+    main_91a672bbb: "main-91a672bbb", 0x990D_EC1E, Skirmish;
+    main_3d1927ff9: "main-3d1927ff9", 0xD9EF_86C1, Skirmish;
+    sparse_349f00aba: "sparse-349f00aba", 0xE033_4F41, Skirmish;
+    main_384dc4046: "main-384dc4046", 0xB3B9_9F82, Skirmish;
+    storms_272bc4f52: "storms-272bc4f52", 0xD745_1610, Skirmish;
+    vera_ai_96902ab33: "vera-ai-96902ab33", 0xE1C5_4EBA, Skirmish;
 }
 
 const TUNNEL_FIXTURE: &str = "v0.3.9-tunnel";
@@ -103,10 +113,9 @@ fn fixture(release: &str) -> Vec<u8> {
 }
 
 #[test]
-fn current_writer_has_a_frozen_player_save() {
-    let latest = RELEASES.last().unwrap();
-    let header = GameSnapshot::read_header(&fixture(latest))
-        .expect("the current writer must admit its frozen player-save header");
+fn current_writer_matches_the_stock_layout() {
+    let current = GameSnapshot::save_validated(&Simulation::new(), 0, 0, "current writer", 0);
+    let header = GameSnapshot::read_header(&current).unwrap();
     // A stock snapshot-layout build has no test-support. With its output set,
     // a cfg-only change to the actual player's wire layout fails this row.
     if let Ok(stock) = std::env::var("VERA20K_STOCK_WRITER_LAYOUT") {
@@ -209,6 +218,25 @@ fn resume_and_save_again(release: &str, layout: u32, mode: ScenarioGameMode) {
         assert_eq!(sim.session().game_mode(), mode, "{release}");
         let player = sim.session().current_house().expect("fixture has a player");
         assert_eq!(sim.interner().resolve(player), "Americans", "{release}");
+        if release == "main-a17a144ca" {
+            let (tank_id, tank) = sim
+                .entities()
+                .iter_sorted()
+                .find(|(_, entity)| sim.interner().resolve(entity.type_ref()) == "APC")
+                .unwrap();
+            let head = tank.temporal.chain_head().expect("the saved erase head");
+            let firer = sim.entities().get(head).expect("the saved shooter");
+            assert!(!tank.is_warped_out() && !tank.ai_frozen());
+            assert_eq!(firer.temporal.warp_target(), Some(tank_id));
+            assert_eq!(
+                firer.temporal.warp_remaining(),
+                Some(if sim.session().tick() == 91 {
+                    1000
+                } else {
+                    992
+                })
+            );
+        }
     };
     exercise(
         release,
@@ -280,6 +308,16 @@ fn resume_changed_digest(name: &str, layout: u32, check: impl Fn(&crate::rules::
     );
 }
 
+// Both historical APC fixtures are Short Games with no base. Keep their house
+// out of the defeat pass while running the ticks that exercise its saved units.
+fn keep_fixture_apcs_alive(sim: &mut Simulation) {
+    assert!(sim.session().game_options().short_game);
+    let player = sim.session().current_house().expect("saved APC house");
+    let house = sim.houses_mut_for_test().get_mut(&player).unwrap();
+    assert_eq!(house.tracking().buildings(), 0);
+    house.make_multiplay_passive();
+}
+
 #[test]
 fn released_alpha_shapes_retain_their_owners_and_purge_only_the_expired_glow() {
     crate::test_fixture::on_game_stack(|| {
@@ -300,6 +338,7 @@ fn released_alpha_shapes_retain_their_owners_and_purge_only_the_expired_glow() {
                         (2, [-31, 44], "COMPATGLOW", false, false),
                     ]
                 );
+                keep_fixture_apcs_alive(&mut runtime.simulation);
                 let commands = runtime.simulation.take_due_commands();
                 runtime.advance_frame_for_tooling(&commands, 67).unwrap();
                 remaining(&runtime.simulation);
@@ -343,6 +382,7 @@ fn check_released_transit() {
                     .active_tube()
                     .is_some()
             );
+            keep_fixture_apcs_alive(&mut runtime.simulation);
             for _ in 0..400 {
                 let commands = runtime.simulation.take_due_commands();
                 runtime.advance_frame_for_tooling(&commands, 67).unwrap();

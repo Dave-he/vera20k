@@ -61,17 +61,8 @@ fn browser_admission_rejects_other_build_capability() {
     let repository = SaveRepository::at(directory.path());
     let bytes = GameSnapshot::save_validated(&Simulation::new(), 0, 0, "other build", 0);
     let header = GameSnapshot::read_header(&bytes).unwrap();
-    // Any other capability combination must be refused; flip every bit so this
-    // stays a foreign mode as capabilities are added. No build records Ares,
-    // NPatch or VeraX any more (all three are per-game switches), so those
-    // bits are always flipped on.
-    let other_capability = crate::rules::compatibility::RulesCompatibility::from_capabilities(
-        true,
-        !crate::rules::PHOBOS_ENABLED,
-        true,
-        true,
-        !crate::rules::NPBUG_ENABLED,
-    );
+    // A historical capability remains readable but no current build records it.
+    let other_capability = crate::rules::compatibility::RulesCompatibility::AresVeraX;
     let mut header = serde_json::to_value(header).unwrap();
     header["compatibility"] = serde_json::to_value(other_capability).unwrap();
     let header: GameSnapshotHeader = serde_json::from_value(header).unwrap();

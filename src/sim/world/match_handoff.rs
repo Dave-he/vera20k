@@ -21,9 +21,9 @@ impl Simulation {
     /// ([`Self::separate_turn_streams`]); and the idle objects sleep, which
     /// changes no result (`Self::sleep_idle_objects_in_match`).
     pub fn begin_match_handoff(&mut self) {
-        self.batch_path_searches();
-        self.batch_target_scans();
-        self.present_effect_anims();
+        crate::sim::movement::path_batch::batch_path_searches(&mut self.path_batch);
+        super::batch_target_scans(&mut self.scan_batch);
+        crate::sim::anim_class::present_effect_anims(&mut self.effect_anims);
         self.separate_turn_streams(true);
         self.sleep_idle_objects_in_match();
     }

@@ -10,17 +10,17 @@ fn vera_ai_policy_changes_the_rules_hash_only_when_enabled() {
     let mut rules = RuleSet::from_ini(&ini).unwrap();
     let enabled = rules.simulation_config_hash();
     // Change the effective policy while retaining the same source INI hash.
-    let mut policy = *rules.vera_ai();
+    let mut policy = *rules.vera_ai_policy();
     policy.enabled = false;
-    rules.set_vera_ai(policy);
+    rules.set_vera_ai_policy(policy);
     let disabled = rules.simulation_config_hash();
     assert_ne!(enabled, disabled);
 
     policy.attack_threshold += 1;
-    rules.set_vera_ai(policy);
+    rules.set_vera_ai_policy(policy);
     assert_eq!(rules.simulation_config_hash(), disabled);
     policy.enabled = true;
-    rules.set_vera_ai(policy);
+    rules.set_vera_ai_policy(policy);
     assert_ne!(rules.simulation_config_hash(), enabled);
 }
 

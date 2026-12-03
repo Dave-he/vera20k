@@ -21,7 +21,7 @@
 
 mod ai_policy_file;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -470,7 +470,3 @@ impl Rng {
         (-2.0 * first.ln()).sqrt() * (std::f64::consts::TAU * second).cos()
     }
 }
-
-/// Keep the unused import of `Path` from warning.
-#[allow(dead_code)]
-fn _unused(_: &Path) {}

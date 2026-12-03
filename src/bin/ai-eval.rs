@@ -9,9 +9,11 @@
 //! ai-eval --ra2-dir <retail> --map Death.mmx --seeds 4 --policy policy.json
 //! ```
 
+// The trainer writes the policy file; this tool only reads it back.
+#[allow(dead_code)]
 mod ai_policy_file;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use vera20k_core::headless_scenario::ai_match::{self, AiMatchRequest};
 
@@ -140,8 +142,3 @@ fn run() -> Result<(), String> {
     );
     Ok(())
 }
-
-/// Keep the unused import of `Path` from warning when the policy file is not
-/// given.
-#[allow(dead_code)]
-fn _unused(_: &Path) {}

@@ -37,6 +37,16 @@ and executes the saved command before it accepts the fixture.
 | `main-b268ba798.sav` | `b268ba798` (Wasm module control points, ArtImageSwap and NPatch) | `skirmish` |
 | `main-0b918d053.sav` | `0b918d053` (Wasm client modules on the control points) | `skirmish` |
 | `main-65fe9a39c.sav` | `65fe9a39c` (Wasm client messages and the fork’s defense cells) | `skirmish` |
+| `main-c3609b58a.sav` | `c3609b58a` (per-house driver policy, PR #4576) | `skirmish` |
+| `main-a17a144ca.sav` | `a17a144ca` (shared Chronosphere and Temporal warp-out flag) | `temporal` |
+| `npatch-1ec2905bba.sav` | `1ec2905bba` (NPatch launch setting and NPExt fixes) | `skirmish` |
+| `v0.4.3.sav` | `f0e5a0ebb` | `skirmish` |
+| `main-91a672bbb.sav` | `91a672bbb` (Wasm module house production, PR #5410; unit sensor cells, PR #4890) | `skirmish` |
+| `main-3d1927ff9.sav` | `3d1927ff9` (No Harvester Auto-Attack) | `skirmish` |
+| `sparse-349f00aba.sav` | `349f00aba` (sparse building facts) | `skirmish` |
+| `main-384dc4046.sav` | `384dc4046` (one map owner) | `skirmish` |
+| `storms-272bc4f52.sav` | `272bc4f52` (concurrent Lightning Storms, PR #5388) | `skirmish` |
+| `vera-ai-96902ab33.sav` | `96902ab33` (VERA AI) | `skirmish` |
 
 The Kratos writer revision is in PR #5080. In a fresh clone, fetch it with
 `git fetch origin pull/5080/head` before checking out `bc55c35e7`. The Wasm
@@ -45,7 +55,7 @@ modules writers are in PR #5183: fetch `pull/5183/head` before checking out
 `pull/5172/head` before checking out `2e67ebaa8` or `fb29ff473`. The control points writers are in PR #5245: fetch
 `pull/5245/head` before checking out `d17e45e42` or `b268ba798`. The client
 modules writer is in PR #5251: fetch `pull/5251/head` before checking out
-`0b918d053`. The
+`0b918d053`. Fetch `pull/4576/head` for the driver-policy writer `c3609b58a`. The
 `2e67ebaa8` row is the writer after NPatch left the build flags: its layout
 `0xE5279FB2` stores each processed rules layer's NPatch key reads beside
 Tiberian Sun's web fields, which `30e9a0f38` predated.
@@ -75,6 +85,29 @@ The image-states scenario registers the authored `COMPATGLOW` animation and
 a `POST` overlay using the same picture. The writer at `eb05f451e` included
 both types' image state in the rules digest before the alternate-theater ART
 flag existed. Its test checks both registries after conversion.
+
+The `1ec2905bba` writer is in PR #5250: fetch `pull/5250/head` before checking
+out the revision. Its `0xC3475E7D` layout is the first with the NPatch launch
+setting and NPExt fields; the sparse-state writer reads it at the same
+positional bytes under layout `0xE0334F41`, and the map owner's writer under
+`0xB3B99F82`.
+
+`v0.4.3.sav` comes from the v0.4.3 release commit and shares that layout. The
+`91a672bbb` writer on main adds the Wasm modules' house production state
+(RFC 0001 0.3.0) and the cell each unit's sensor circle sits at, layout
+`0x990DEC1E`. The `3d1927ff9` writer adds VERA's No Harvester Auto-Attack
+match option, layout `0xD9EF86C1`. The `384dc4046` writer nests the world's
+MapClass fields in one `WorldMap` at the same positional bytes, layout
+`0xB3B99F82`. The concurrent Lightning Storms writer `272bc4f52` is in PR #5388:
+fetch `pull/5388/head` before checking it out. It adds the extra storms,
+layout `0xD7451610`. The VERA AI writer `96902ab33` adds the AI each House
+plays, layout `0xE1C54EBA`.
+
+The `a17a144ca` fixture represents a unit after Chronosphere arrival with a live
+erase head and a clear warp-out flag. The shooter still holds its Attack order.
+Loading and applying the queued tick-92 speed change leaves the unit able to act
+and advances the shooter's erase progress from 1000 to 992. Both sides of the
+link survive the next ordinary save and cold reload.
 
 To reproduce a fixture, create a detached worktree at its writer commit. Run
 the following from that worktree with your current checkout available at

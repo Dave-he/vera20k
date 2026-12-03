@@ -25,7 +25,7 @@ impl RuleSet {
         self.source_ini_hash.hash(&mut hasher);
         // The effective policy may differ from the INI, and older builds
         // could read the same INI text without playing [VeraAI].
-        let policy = self.vera_ai();
+        let policy = self.vera_ai_policy();
         if policy.enabled {
             b"vera-ai-policy-v1".hash(&mut hasher);
             policy.max_houses.hash(&mut hasher);
@@ -1384,6 +1384,12 @@ impl RuleSet {
         }
         let general = &self.general;
         if self.npatch() {
+            b"npatch-features-v1".hash(&mut hasher);
+        }
+        if self.npatch_fixes() {
+            b"npatch-fixes-v1".hash(&mut hasher);
+        }
+        if self.npatch() {
             general.vehicle_parachute.hash(&mut hasher);
         }
         (
@@ -1581,6 +1587,7 @@ impl RuleSet {
         self.buildup_assets.hash(&mut hasher);
         self.rubble_assets.hash(&mut hasher);
         self.terrain_assets.hash(&mut hasher);
+        self.alpha_images.hash_declared_pictures(&mut hasher);
         b"art-smudge-config-v2".hash(&mut hasher);
         self.art_registry.fold_smudge_anim_dims(&mut hasher);
         // These effective Bullet values feed FireAt and drawing after load. Hash
@@ -1781,8 +1788,11 @@ impl RuleSet {
     /// sizes, the frame count, bounds and middle frame of each animation that
     /// affects play or that a simulation owner waits on, the first weather
     /// bolt's image height, whether a scorching or cratering animation's
-    /// frame is large, and in an Ares game which particle AlphaImage SHPs
-    /// loaded. A file that changes only how something looks (other pixels,
+    /// frame is large, which overlay types without a CellAnim have an image,
+    /// and in an Ares game which particle AlphaImage SHPs loaded. Each is
+    /// the fact itself, whichever file gave it (an SHP, a VXL, a picture or
+    /// a model), so equal facts fold equally whether or not the retail file
+    /// is there. A file that changes only how something looks (other pixels,
     /// another palette, a model's other parts, the file that supplied an
     /// image, the frames of an effect animation that changes nothing but its
     /// picture) leaves the number as it is, so players with such files play
@@ -1804,6 +1814,9 @@ impl RuleSet {
         self.buildup_assets.hash(&mut hasher);
         self.terrain_assets.hash(&mut hasher);
         self.rubble_assets.fold_admissions(&mut hasher);
+        // Which overlays authored placement admits (`authored_overlay`),
+        // from an SHP or a picture alike.
+        self.effect_assets.fold_overlay_admission(&mut hasher);
         // IsVoxel and the tilt matrix behind a shot's origin
         // (`combat::area_rocker`, `combat::fire_coord`).
         self.voxel_assets.fold_loaded(&mut hasher);
@@ -1872,6 +1885,7 @@ impl RuleSet {
         files.extend(self.buildup_assets.folder_files());
         files.extend(self.terrain_assets.folder_files());
         files.extend(self.rubble_assets.folder_files());
+        files.extend(self.effect_assets.overlay_picture_files());
         files.extend(self.voxel_assets.folder_files());
         if self.ares {
             files.extend(

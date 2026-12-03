@@ -169,7 +169,16 @@ pub(crate) fn build(state: &mut AppState) {
     let values = ui.tree.shows_values().then(|| {
         TextValue::ALL.map(|value| crate::app::presentation::layout_parts::value_text(&state.match_state, value))
     });
-    let side = crate::app::presentation::sidebar_render::current_sidebar_side(&state.frontend, &state.match_state);
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        ),
+        &state.shell_rules,
+        &state.match_state.sim_runtime,
+    );
+    let side =
+        crate::app::presentation::sidebar_render::current_sidebar_side(&state.match_state, rules);
     let screen = Rect::new(
         0,
         0,
@@ -192,6 +201,7 @@ pub(crate) fn build(state: &mut AppState) {
     let AppState {
         renderer,
         process_assets,
+        strings,
         match_state,
         ..
     } = state;
@@ -218,12 +228,15 @@ pub(crate) fn build(state: &mut AppState) {
             &renderer.batch_renderer,
             assets,
             source,
-            ui.tree.take_named_art(),
+            ui.tree
+                .take_named_art()
+                .into_iter()
+                .chain(ui.status.take_new_art()),
         );
     }
     let art = Some(ui.art.art());
     let font = &renderer.bit_font;
-    let csf = process_assets.csf.as_ref();
+    let csf = strings.table();
     let measure = FrameMeasure {
         font,
         csf,
@@ -343,10 +356,11 @@ fn node_part(
 }
 
 /// What a picture of the layers is judged by
-/// (`match_runtime::redraw_gate`): their [`layers_revision`] and the tree's
-/// buttons' looks ([`UiTree::looks`]), which live beside the GUI.
-pub(crate) fn layers_key(gui: &Gui, ui: &UiModules) -> ((usize, u64), u64) {
-    (layers_revision(gui), ui.tree.looks())
+/// (`match_runtime::redraw_gate`): their [`layers_revision`], the tree's
+/// buttons' looks ([`UiTree::looks`]), which live beside the GUI, and the
+/// status templates' revision (`status::ModuleStatus::revision`).
+pub(crate) fn layers_key(gui: &Gui, ui: &UiModules) -> ((usize, u64), u64, u64) {
+    (layers_revision(gui), ui.tree.looks(), ui.status.revision())
 }
 
 /// How many top-level nodes the layers hold and the latest GUI revision any

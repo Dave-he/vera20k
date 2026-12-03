@@ -49,12 +49,14 @@ Thumbs.db
 !/docs/capabilities.md
 !/docs/rfcs/
 !/docs/hd-art.md
+!/docs/widescreen.md
 !/docs/wasm.md
 !/docs/aarch64-linux.md
 !/docs/sim-thread.md
 !/docs/scale-benchmark.md
 !/docs/ares.md
 !/docs/android.md
+!/docs/ai-mass-team-phase.md
 !/docs/ares-side-defaults.md
 !/docs/ares-country-presentation.md
 !/docs/ares-country-paradrop.md
@@ -108,9 +110,7 @@ Thumbs.db
 !/docs/ini-roots.md
 !/docs/personal-rules.md
 !/docs/modding.md
-!/docs/wasm-modules.md
-!/docs/wasm-modules-tutorial.zh-CN.md
-!/docs/wasm-modules-tutorial-ts.zh-CN.md
+!/docs/wasm-modules/
 !/docs/map-format.md
 !/docs/terrain-deformation.md
 !/docs/ts-ice.md
@@ -136,10 +136,13 @@ Thumbs.db
 !/docs/ra2-mode.md
 !/docs/jumpjet-smooth-facing.md
 !/docs/ai-nearest-enemy.md
+!/docs/vera-ai.md
 !/docs/jumpjet-land-nearby.md
 !/docs/formation-line.md
 !/docs/ferry.md
+!/docs/guard-zone.md
 !/docs/auto-repair.md
+!/docs/campaign-game-speed.md
 !/docs/autosave.md
 !/docs/level-bridge-decks.md
 !/docs/minimap-beacons.md
@@ -162,6 +165,12 @@ Thumbs.db
 !/docs/zh-CN/
 !/docs/images/
 !/docs/images/**
+!/docs/picture-model-art.md
+!/docs/picture-model-tutorial.md
+!/docs/picture-model-tutorial.zh-CN.md
+!/docs/opus-audio.md
+!/docs/zoom-one-pass.md
+!/docs/no-harvester-auto-attack.md
 
 .mcp.json
 # Cloudflare CLI cache: holds the account ID and email wherever `cf` runs.
@@ -190,6 +199,7 @@ tools/vendor-eval/
 !/README.ar.md
 !/README.es.md
 !/README.ja.md
+!/README.ko.md
 !/README.ru.md
 !/README.th.md
 !/README.tr.md
@@ -221,3 +231,4 @@ tools/vendor-eval/
 /android/local.properties
 /android/**/build/
 /android/app/src/main/jniLibs/
+!/docs/lightning-storm-concurrency.md

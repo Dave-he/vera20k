@@ -124,7 +124,7 @@ fn world(
         ));
     }
     let mut rules = rules.clone();
-    rules.set_vera_ai(policy);
+    rules.set_vera_ai_policy(policy);
     (sim, names, target, units, rules)
 }
 
@@ -141,7 +141,7 @@ fn a_house_the_player_does_not_take_keeps_the_orders_it_had() {
         2,
     );
     // The policy is off in the rules the player reads, so nothing moves.
-    rules.set_vera_ai(VeraAiPolicy::default());
+    rules.set_vera_ai_policy(VeraAiPolicy::default());
     update_vera_ai(&mut sim, &rules, names[0], &mut FrameEffects::default());
     for unit in &units {
         assert_eq!(orders(&sim, *unit), (None, None));

@@ -35,15 +35,20 @@ use super::{
 };
 use crate::app::AppState;
 use crate::app::PlatformState;
+use crate::app::external_launch::ExternalLaunch;
+use crate::app::frontend::shell_layout::ShellLayout;
 use crate::app::frontend::state::FrontendState;
+use crate::app::maps::Maps;
 use crate::app::match_runtime::session::MatchSession;
 use crate::app::match_runtime::state::MatchState;
 use crate::app::process_assets::ProcessAssets;
 use crate::app::renderer_state::RendererState;
 use crate::app::shell_network_setup::{NetworkSetupEvent, NetworkSetupRequest};
+use crate::app::strings::Strings;
 use crate::i18n::tr;
 use crate::net::udp::LanUdpTransport;
 use crate::ui::chat_translation::{ChatLanguage, ChatReply, only_repeats, without_note};
+use crate::ui::shell::controller::DialogController;
 use crate::ui::wol_account::{AccountRequest, AccountSuccess};
 use events::apply_event;
 pub(crate) use events::{decode_external_watch_grant, relay_ticket_is_watch};
@@ -71,12 +76,12 @@ use sign_in::{
     forget_deleted_account, forget_sign_in, remember_online_name, remember_sign_in, settings_dir,
     sign_in_credential,
 };
-use winit::window::Window;
 
 // The deployment sets this at build time; a runtime override supports staging.
+const PUBLIC_LOBBY_URL: &str = "https://lobby.vera20k.org";
 const DEFAULT_LOBBY_URL: &str = match option_env!("VERA20K_LOBBY_URL") {
     Some(value) => value,
-    None => "https://lobby.vera20k.org",
+    None => PUBLIC_LOBBY_URL,
 };
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -131,6 +136,11 @@ pub(crate) struct LobbyAnswer {
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn lobby_get(path: &str, if_none_match: Option<&str>) -> Result<LobbyAnswer> {
     let url = format!("{}{path}", lobby_base_url()?.trim_end_matches('/'));
+    public_get(&url, if_none_match)
+}
+
+#[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+fn public_get(url: &str, if_none_match: Option<&str>) -> Result<LobbyAnswer> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(0)
@@ -140,7 +150,7 @@ pub(crate) fn lobby_get(path: &str, if_none_match: Option<&str>) -> Result<Lobby
         .timeout_per_read(Some(std::time::Duration::from_secs(30)))
         .build()
         .into();
-    let mut request = agent.get(&url).header("User-Agent", http::USER_AGENT);
+    let mut request = agent.get(url).header("User-Agent", http::USER_AGENT);
     if let Some(tag) = if_none_match {
         request = request.header("If-None-Match", tag);
     }
@@ -163,6 +173,16 @@ pub(crate) fn lobby_get(path: &str, if_none_match: Option<&str>) -> Result<Lobby
 #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn lobby_get(_path: &str, _if_none_match: Option<&str>) -> Result<LobbyAnswer> {
     anyhow::bail!("the browser build reads the lobby only through its session")
+}
+
+/// Optional gallery metadata for the official lobby. A custom lobby owns its
+/// own catalog and never contacts the production website for these categories.
+pub(crate) fn gallery_categories_get() -> Result<Option<LobbyAnswer>> {
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    if lobby_base_url()?.trim_end_matches('/') == PUBLIC_LOBBY_URL {
+        return public_get("https://vera20k.org/maps/categories.json", None).map(Some);
+    }
+    Ok(None)
 }
 
 /// The departing visit's same HTTP/cleanup owner survives the menu teardown.
@@ -445,12 +465,13 @@ fn update_required_text(message: Option<&str>) -> String {
 }
 
 /// The lobby says this version is behind: the desktop updater checks again
-/// ([`crate::app::updater::lobby_outdated`]).
-fn lobby_says_outdated(frontend: &mut FrontendState) {
+/// ([`crate::app::updater::lobby_outdated`]), unless this process runs an
+/// external launch (`external_launch`).
+fn lobby_says_outdated(frontend: &mut FrontendState, external_launch: bool) {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    crate::app::updater::lobby_outdated(frontend);
+    crate::app::updater::lobby_outdated(frontend, external_launch);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    let _ = frontend;
+    let _ = (frontend, external_launch);
 }
 
 /// The external launch's online visit: once its match ends or admission
@@ -797,8 +818,9 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
     for (lobby, name) in std::mem::take(&mut state.frontend.online_cleanup.deleted_accounts) {
         forget_deleted_account(
             &mut state.frontend,
-            state.platform.game_config.as_ref(),
-            &mut state.persistence.options_profile,
+            &mut state.dialogs,
+            state.config.game_config(),
+            &mut state.settings,
             &lobby,
             &name,
         );
@@ -879,7 +901,10 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
                 && !super::lobby::awaits_watch(state.frontend.wol.as_ref(), &watch.match_id)
         }) {
             cancel_watch_start(
+                &mut state.shell_art,
                 &mut state.frontend,
+                &state.shell_layout,
+                &state.maps,
                 &state.platform.window,
                 &mut state.match_state,
                 &mut service,
@@ -987,8 +1012,8 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
                     let text = if let Some(MapTooSmall(capacity)) = error.downcast_ref() {
                         crate::assets::csf_file::format_csf(
                             &state
-                                .process_assets
-                                .csf_label("TXT_SCENARIO_TOO_SMALL", "TXT_SCENARIO_TOO_SMALL"),
+                                .strings
+                                .label("TXT_SCENARIO_TOO_SMALL", "TXT_SCENARIO_TOO_SMALL"),
                             &[crate::assets::csf_file::CsfArg::Int(i64::from(*capacity))],
                         )
                     } else {
@@ -998,11 +1023,24 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
                         service.start_preparation = None;
                         fail_start(state, &text);
                     } else {
+                        let rules = crate::app::shell_rules::active_rules(
+                            crate::app::shell_rules::RulesSource::of(
+                                state.frontend.shell_route,
+                                &state.frontend.screen,
+                            ),
+                            &state.shell_rules,
+                            &state.match_state.sim_runtime,
+                        );
                         notice(
                             &mut state.frontend,
+                            &mut state.dialogs,
+                            &state.shell_layout,
+                            &state.maps,
                             &state.platform.window,
                             &state.match_state,
+                            rules,
                             &state.process_assets,
+                            &state.strings,
                             &state.renderer,
                             &text,
                         );
@@ -1012,11 +1050,24 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
         }
         if service.room.choices_unanswered(Instant::now()) {
             restore_accepted_options(state, &service);
+            let rules = crate::app::shell_rules::active_rules(
+                crate::app::shell_rules::RulesSource::of(
+                    state.frontend.shell_route,
+                    &state.frontend.screen,
+                ),
+                &state.shell_rules,
+                &state.match_state.sim_runtime,
+            );
             notice(
                 &mut state.frontend,
+                &mut state.dialogs,
+                &state.shell_layout,
+                &state.maps,
                 &state.platform.window,
                 &state.match_state,
+                rules,
                 &state.process_assets,
+                &state.strings,
                 &state.renderer,
                 &tr("VERA:ChoicesNotAcknowledged"),
             );
@@ -1035,10 +1086,14 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
             if service.watching.is_some() {
                 log::warn!("Could not watch the match: {error:#}");
                 fail_watch(
+                    &mut state.shell_art,
                     &mut state.frontend,
+                    &mut state.dialogs,
+                    &state.shell_layout,
+                    &state.maps,
                     &state.platform.window,
                     &mut state.match_state,
-                    &state.process_assets,
+                    &state.strings,
                     &mut service,
                     "VERA:RelayConnectionFailed",
                 );
@@ -1048,21 +1103,36 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
                 fail_start(state, &tr(line));
             }
         }
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        );
         poll_maps(
             &mut state.frontend,
+            &mut state.dialogs,
+            &state.shell_layout,
+            &state.maps,
             &state.platform,
+            &state.config,
             &mut state.match_state,
+            rules_source,
+            &state.shell_rules,
             &state.process_assets,
+            &state.strings,
             &state.renderer,
             &mut service,
         );
         if let Err(error) = poll_watch(state, &mut service) {
             log::warn!("Could not watch the match: {error:#}");
             fail_watch(
+                &mut state.shell_art,
                 &mut state.frontend,
+                &mut state.dialogs,
+                &state.shell_layout,
+                &state.maps,
                 &state.platform.window,
                 &mut state.match_state,
-                &state.process_assets,
+                &state.strings,
                 &mut service,
                 "VERA:WatchCouldNotStart",
             );
@@ -1071,23 +1141,44 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
             service.poll_renewal(crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32);
         }
         if service.spawned {
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            );
             poll_spawned_exit(
                 &state.platform,
                 &state.renderer,
                 &state.diag,
                 &mut state.frontend,
                 &mut state.match_state,
+                rules_source,
+                &state.shell_rules,
                 &state.process_assets,
+                &state.strings,
                 &mut state.audio,
-                &state.persistence,
+                &state.settings,
+                &state.external_launch,
                 &mut service,
             );
         }
+        let rules = crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            ),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        );
         show_problem_line(
             &mut state.frontend,
+            &mut state.dialogs,
+            &state.shell_layout,
+            &state.maps,
             &state.platform.window,
             &state.match_state,
+            rules,
             &state.process_assets,
+            &state.strings,
             &state.renderer,
         );
     }
@@ -1097,17 +1188,27 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
 
 fn notice(
     frontend: &mut FrontendState,
-    window: &Window,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    window: &crate::app::state::PlatformWindow,
     match_state: &MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     process_assets: &ProcessAssets,
+    strings: &Strings,
     renderer: &RendererState,
     text: &str,
 ) {
     crate::app::shell_lan::append_chat(
         renderer,
         frontend,
+        dialogs,
+        shell_layout,
+        maps,
         match_state,
+        rules,
         process_assets,
+        strings,
         crate::ui::lan_shell::LanChatLine {
             text: text.encode_utf16().collect(),
             color: u32::MAX,
@@ -1119,18 +1220,32 @@ fn notice(
 /// The room's map transfer runs only between matches.
 fn poll_maps(
     frontend: &mut FrontendState,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
     platform: &PlatformState,
+    config: &crate::app::config::Config,
     match_state: &mut MatchState,
+    rules_source: crate::app::shell_rules::RulesSource,
+    shell_rules: &crate::app::shell_rules::ShellRules,
     process_assets: &ProcessAssets,
+    strings: &Strings,
     renderer: &RendererState,
     service: &mut LiveService,
 ) {
     if !service.spawned && service.pending.is_none() && service.match_id.is_none() {
         maps::poll(
             frontend,
+            dialogs,
+            shell_layout,
+            maps,
             platform,
+            config,
             match_state,
+            rules_source,
+            shell_rules,
             process_assets,
+            strings,
             renderer,
             service,
         );
@@ -1157,9 +1272,14 @@ fn problem_chat_open(
 
 fn show_problem_line(
     frontend: &mut FrontendState,
-    window: &Window,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    maps: &Maps,
+    window: &crate::app::state::PlatformWindow,
     match_state: &MatchState,
+    rules: Option<&crate::rules::ruleset::RuleSet>,
     process_assets: &ProcessAssets,
+    strings: &Strings,
     renderer: &RendererState,
 ) {
     let open = problem_chat_open(
@@ -1182,9 +1302,14 @@ fn show_problem_line(
     {
         notice(
             frontend,
+            dialogs,
+            shell_layout,
+            maps,
             window,
             match_state,
+            rules,
             process_assets,
+            strings,
             renderer,
             &text,
         );
@@ -1207,11 +1332,24 @@ fn fail_start(state: &mut AppState, text: &str) {
         // A rejected HTTP Start has not handed the setup to the lobby runner.
         // Keep the ordinary host/join screen and release its pending input.
         protocol.set_start_phase(crate::app::shell_network_setup::StartPhase::Idle);
+        let rules = crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            ),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        );
         notice(
             &mut state.frontend,
+            &mut state.dialogs,
+            &state.shell_layout,
+            &state.maps,
             &state.platform.window,
             &state.match_state,
+            rules,
             &state.process_assets,
+            &state.strings,
             &state.renderer,
             text,
         );
@@ -1269,7 +1407,7 @@ fn cancel_pending(
 /// start stop, and nothing waits for the host's answer.
 fn end_room(
     frontend: &mut FrontendState,
-    window: &Window,
+    window: &crate::app::state::PlatformWindow,
     match_state: &mut MatchState,
     service: &mut LiveService,
 ) {
@@ -1291,8 +1429,12 @@ pub(crate) fn keep_network_report(
     }
 }
 
-pub(super) fn match_returned(frontend: &mut FrontendState, session: &MatchSession) {
-    let report = match_report(frontend);
+pub(super) fn match_returned(
+    frontend: &mut FrontendState,
+    external_launch: &ExternalLaunch,
+    session: &MatchSession,
+) {
+    let report = match_report(external_launch);
     let back_to_room = session.awaiting_wol_room_return();
     if let Some(visit) = frontend.wol.as_mut() {
         visit.match_returned(report, Instant::now(), back_to_room);
@@ -1303,12 +1445,13 @@ pub(super) fn match_returned(frontend: &mut FrontendState, session: &MatchSessio
 /// `App::record_match_result` decided them, and when it did.
 type MatchReport = (Option<&'static str>, Option<Vec<String>>, Option<Instant>);
 
-fn match_report(frontend: &FrontendState) -> MatchReport {
+fn match_report(external_launch: &ExternalLaunch) -> MatchReport {
     (
-        crate::app::App::match_result(frontend)
-            .map(crate::app::cncnet::ExternalMatchResult::as_str),
-        crate::app::App::match_winners(frontend).map(<[String]>::to_vec),
-        crate::app::App::match_result_at(frontend),
+        external_launch
+            .result()
+            .map(crate::app::external_launch::ExternalMatchResult::as_str),
+        external_launch.winners().map(<[String]>::to_vec),
+        external_launch.result_at(),
     )
 }
 
@@ -1343,7 +1486,7 @@ impl super::WolVisit {
 
 pub(super) fn leave_visit(
     frontend: &mut FrontendState,
-    window: &Window,
+    window: &crate::app::state::PlatformWindow,
     match_state: &mut MatchState,
 ) {
     if let Some(mut service) = take_service(frontend.wol.as_mut()) {
@@ -1367,7 +1510,8 @@ pub(super) fn leave_visit(
 /// whose loading failed does.
 pub(crate) fn retire_visit_for_exit(
     frontend: &mut FrontendState,
-    window: &Window,
+    external_launch: &mut ExternalLaunch,
+    window: &crate::app::state::PlatformWindow,
     match_state: &mut MatchState,
 ) {
     let Some(visit) = frontend
@@ -1384,11 +1528,11 @@ pub(crate) fn retire_visit_for_exit(
         .is_some_and(LiveService::match_unfinished)
     {
         crate::app::App::record_match_result(
-            frontend,
+            external_launch,
             match_state,
-            crate::app::cncnet::ExternalMatchResult::Quit,
+            crate::app::external_launch::ExternalMatchResult::Quit,
         );
-        let report = match_report(frontend);
+        let report = match_report(external_launch);
         if let Some(visit) = frontend.wol.as_mut() {
             visit.match_left_for_exit(report, Instant::now());
         }

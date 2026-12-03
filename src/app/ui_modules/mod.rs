@@ -65,10 +65,12 @@
 //! the modules' hotkeys ([`key_unused`]), which know the game's bound keys
 //! ([`rebind_game_keys`]).
 
+pub(crate) mod field;
 pub(crate) mod host;
 pub(crate) mod local;
 pub(crate) mod paint;
 pub(crate) mod reads;
+pub(crate) mod status;
 pub(crate) mod storage;
 pub(crate) mod tree;
 
@@ -91,6 +93,7 @@ use reads::{ClientView, LocalFacts};
 use storage::Storage;
 use tree::UiTree;
 
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
 pub(crate) use crate::sim::ext_modules::client_reads::Viewer;
 
 /// Module log lines shown in the console per module and render frame; the
@@ -110,6 +113,10 @@ pub(crate) struct UiModuleSources {
     pub map_layout: Option<IniFile>,
     /// `[VeraWasm] StorageId=`, else the map's file name.
     pub map_storage_id: String,
+    /// The `[VeraStatus]` sections of the mod's `veraui.ini` and of the map
+    /// ([`status`]).
+    pub mod_status: Option<IniFile>,
+    pub map_status: Option<IniFile>,
     /// Why a module could not be read; told to the player, the match plays
     /// without it.
     pub problems: Vec<String>,
@@ -145,6 +152,15 @@ impl UiModuleSources {
         if !layout.is_empty() {
             sources.map_layout = Some(IniFile::from_sections(layout));
         }
+        sources.map_status = status_sections(map);
+        sources.mod_status = assets
+            .get_with_source_ref(crate::ui::match_layout::FILE_NAME)
+            .and_then(|(bytes, _)| {
+                let mut complete = bytes.to_vec();
+                complete.push(b'\n');
+                IniFile::from_bytes(&complete).ok()
+            })
+            .and_then(|ini| status_sections(&ini));
         sources.map_storage_id = map
             .section_or_empty(crate::map::ext_module_pack::SECTION)
             .read_name("StorageId", 64)
@@ -182,16 +198,32 @@ impl UiModuleSources {
     }
 
     fn is_empty(&self) -> bool {
-        self.mod_module.is_none() && self.map_module.is_none() && self.map_layout.is_none()
+        self.mod_module.is_none()
+            && self.map_module.is_none()
+            && self.map_layout.is_none()
+            && self.mod_status.is_none()
+            && self.map_status.is_none()
     }
+}
+
+/// `ini`'s `[VeraStatus]` sections ([`status::is_status_section`]), if any.
+fn status_sections(ini: &IniFile) -> Option<IniFile> {
+    let sections: Vec<_> = ini
+        .section_names()
+        .into_iter()
+        .filter(|name| status::is_status_section(name))
+        .filter_map(|name| ini.section(name).cloned())
+        .collect();
+    (!sections.is_empty()).then(|| IniFile::from_sections(sections))
 }
 
 /// `VeraUI` or `VeraUI.<part>`, case as the INI reader keeps it.
 fn is_map_layout_section(name: &str) -> bool {
-    name.len() >= MAP_LAYOUT_PREFIX.len()
-        && name[..MAP_LAYOUT_PREFIX.len()].eq_ignore_ascii_case(MAP_LAYOUT_PREFIX)
-        && (name.len() == MAP_LAYOUT_PREFIX.len()
-            || name.as_bytes()[MAP_LAYOUT_PREFIX.len()] == b'.')
+    name.split_at_checked(MAP_LAYOUT_PREFIX.len())
+        .is_some_and(|(prefix, rest)| {
+            prefix.eq_ignore_ascii_case(MAP_LAYOUT_PREFIX)
+                && (rest.is_empty() || rest.starts_with('.'))
+        })
 }
 
 /// The map's file name, the default map storage key (RFC 10, "Storage").
@@ -231,6 +263,11 @@ pub(crate) struct UiModules {
     /// The pictures the tree's nodes name, found as they are named
     /// ([`paint`]).
     art: crate::render::sidebar_chrome::NamedPictures,
+    /// The status templates over the battlefield ([`status`]).
+    pub(crate) status: status::ModuleStatus,
+    /// The decorations' revision the frames' local looks were last made
+    /// from ([`publish_local_looks`]).
+    published_looks: Option<u64>,
     local: LocalState,
     /// `client_on_start` given since load or the last catch-up.
     started: bool,
@@ -255,6 +292,13 @@ struct CallOutput {
 }
 
 impl UiModules {
+    /// Forget the pictures, drawn on a device that is gone: the nodes name
+    /// them again on the next paint (`App::recover_graphics`).
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fn forget_art(&mut self) {
+        self.art = Default::default();
+    }
+
     /// What a module's `ItemTooltips` on cameo grid `grid` adds to type
     /// `type_name`'s tooltip (appendix 7.10), for the sidebar's cameo tips.
     pub(crate) fn item_tooltip(
@@ -265,6 +309,11 @@ impl UiModules {
         self.tree.item_tooltip(grid, type_name)
     }
 
+    /// The texture the named pictures are in, once one was found.
+    pub(crate) fn picture_texture(&self) -> Option<&crate::render::batch::BatchTexture> {
+        self.art.texture()
+    }
+
     fn new(map_ui: MapUi) -> Self {
         Self {
             slots: Vec::new(),
@@ -272,6 +321,8 @@ impl UiModules {
             tree: UiTree::new(),
             huds: paint::ModuleHuds::default(),
             art: Default::default(),
+            status: status::ModuleStatus::default(),
+            published_looks: None,
             local: LocalState::new(),
             started: false,
             outbox: ClientOutbox::default(),
@@ -296,6 +347,7 @@ impl UiModules {
             map_ui,
             tree,
             local,
+            status,
             ..
         } = self;
         let mut failed = Vec::new();
@@ -314,6 +366,7 @@ impl UiModules {
                     inputs,
                     gui: &mut *gui,
                     tree: &mut *tree,
+                    status: &mut *status,
                     local: &mut *local,
                     storage: &mut slot.storage,
                     effects: &mut out.effects,
@@ -333,6 +386,8 @@ impl UiModules {
         for (index, fault) in failed.into_iter().rev() {
             let slot = self.slots.remove(index);
             self.tree.remove_source(gui, slot.source);
+            self.status
+                .remove_origin(status::StatusOrigin::of_module(slot.source));
             let reason = format!("{} ui.wasm {fault}", source_label(slot.source));
             log::warn!(target: "ext_module", "client module stopped: {reason}");
             out.lines.push((reason, true));
@@ -357,6 +412,8 @@ impl UiModules {
         let outbox = std::mem::take(&mut self.outbox);
         self.local.deliver_outbox(&outbox, view);
         self.local.observe_selection(selected);
+        self.local
+            .observe_placement(inputs.placement, inputs.placement_submits);
         let mut shared = Vec::new();
         self.tree.take_events(&mut shared);
         let mut per_source: Vec<(Source, Vec<ClientEvent>)> = self
@@ -379,7 +436,14 @@ impl UiModules {
                 .unwrap_or_default();
             module.begin_frame();
             if !events.is_empty() {
-                module.events(host, &events)?;
+                let clicks = events
+                    .iter()
+                    .filter(|event| host.tree.module_input(host.source, event))
+                    .count();
+                host.local.begin_input(host.source, &events, clicks);
+                let handled = module.events(host, &events);
+                host.local.end_input();
+                handled?;
             }
             module.render(host, dt, alpha)
         });
@@ -457,7 +521,7 @@ fn viewport(state: &AppState) -> (u32, u32, u32, u32) {
         &state.renderer,
         &state.frontend.screen,
         &state.match_state.match_presentation,
-        &state.persistence,
+        &state.settings,
     )
 }
 
@@ -468,8 +532,20 @@ fn local_inputs(state: &AppState) -> LocalInputs {
         left as f32 + width as f32 / 2.0,
         top as f32 + height as f32 / 2.0,
     );
+    let input = &state.match_state.input;
+    let type_id = |name: &str| {
+        let runtime = state.match_state.sim_runtime.runtime()?;
+        runtime
+            .resources
+            .rules
+            .type_handle(name)
+            .map(|handle| handle.0)
+    };
+    let (submits, submitted) = input.building_placement_submits();
     LocalInputs {
         camera_cell: battlefield_cell(state, centre.0, centre.1),
+        placement: input.armed_building_type().and_then(type_id),
+        placement_submits: (submits, submitted.and_then(type_id)),
     }
 }
 
@@ -569,6 +645,25 @@ pub(crate) fn install(state: &mut AppState, sources: UiModuleSources) {
         // nothing of it reaches the app.
         drop(out.effects);
     }
+    if let Some(runtime) = state.match_state.sim_runtime.runtime() {
+        let sim = &runtime.simulation;
+        let type_id = |name: &str| sim.interner().get(name).map(|id| id.index());
+        let names = status::Names {
+            type_id: &type_id,
+            vars: sim.ext_modules().vars(),
+        };
+        let map_status = sources.map_status.as_ref().filter(|_| map_allowed);
+        for (origin, ini) in [
+            (status::StatusOrigin::ModIni, sources.mod_status.as_ref()),
+            (status::StatusOrigin::MapIni, map_status),
+        ] {
+            let Some(ini) = ini else {
+                continue;
+            };
+            let problems = ui.status.add_ini(origin, ini, map_ui, &names);
+            lines.extend(problems.into_iter().map(|problem| (problem, true)));
+        }
+    }
     ui.pending_lines = lines;
     if !ui.slots.is_empty() {
         // The simulation cannot see client modules: a match whose only
@@ -581,7 +676,12 @@ pub(crate) fn install(state: &mut AppState, sources: UiModuleSources) {
             runtime.simulation.set_client_event_forwarding(true);
         }
     }
-    if !ui.slots.is_empty() || map_layout.is_some() || !ui.pending_lines.is_empty() {
+    if !ui.slots.is_empty()
+        || map_layout.is_some()
+        || !ui.status.is_empty()
+        || !ui.pending_lines.is_empty()
+    {
+        state.match_state.sim_runtime.capture_status_amounts(ui.status.has_templates());
         state.match_state.ui_modules = Some(ui);
         rebind_game_keys(&mut state.match_state);
     }
@@ -595,6 +695,8 @@ pub(crate) fn drop_modules(match_state: &mut MatchState) {
     if match_state.ui_modules.take().is_none() {
         return;
     }
+    match_state.sim_runtime.set_local_looks(Default::default());
+    match_state.sim_runtime.capture_status_amounts(false);
     let gui = match_state.match_presentation.dialog_ui.gui_mut();
     for origin in [tree::MOD_MODULE, tree::MAP_MODULE, tree::MAP_LAYOUT] {
         gui.remove_origin(origin);
@@ -604,9 +706,8 @@ pub(crate) fn drop_modules(match_state: &mut MatchState) {
 /// `wasm-storage/` in the user's VERA profile folder (RFC 10, "Storage").
 fn storage_root(state: &AppState) -> PathBuf {
     state
-        .platform
-        .game_config
-        .as_ref()
+        .config
+        .game_config()
         .map(|config| config.paths.wasm_storage_dir())
         .unwrap_or_else(|| PathBuf::from("wasm-storage"))
 }
@@ -661,7 +762,15 @@ pub(crate) fn render_frame(state: &mut AppState) {
     }
     let viewer = viewer(state);
     let inputs = local_inputs(state);
-    let selected = crate::app::input::dispatch::selected_in_order(&state.frontend, &state.match_state);
+    let rules = crate::app::shell_rules::active_rules(
+        crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route,
+            &state.frontend.screen,
+        ),
+        &state.shell_rules,
+        &state.match_state.sim_runtime,
+    );
+    let selected = crate::app::input::dispatch::selected_in_order(&state.match_state, rules);
     let playback = state.match_state.match_diagnostics.is_replay_playback();
     let now = Instant::now();
     let mut out = CallOutput::default();
@@ -703,6 +812,47 @@ pub(crate) fn render_frame(state: &mut AppState) {
     post_lines(state, out.lines);
     apply_effects(state, out.effects);
     run_map_part_commands(state);
+    publish_local_looks(&mut state.match_state);
+}
+
+/// The decorations' `Tint`, `TintIntensity` and `HideAnchor` on their
+/// objects (the map's only under `MapUI=full`), handed to the frames ([`crate::app::match_runtime::sim_host::SimHost::set_local_looks`]):
+/// a later decoration's tint replaces an earlier one's on the same object.
+/// Only when the decorations changed since the last frame.
+fn publish_local_looks(match_state: &mut MatchState) {
+    let Some(ui) = match_state.ui_modules.as_mut() else {
+        return;
+    };
+    match_state
+        .sim_runtime
+        .capture_status_amounts(ui.status.has_templates());
+    let revision = ui.tree.attached_revision();
+    if ui.published_looks == Some(revision) {
+        return;
+    }
+    ui.published_looks = Some(revision);
+    let mut looks = crate::app::presentation::frame::LocalLooks::new();
+    let map_may_restyle = ui.map_ui == MapUi::Full;
+    for (decoration, attached) in ui.tree.attached() {
+        if attached.by_map && !map_may_restyle {
+            continue;
+        }
+        // An object reference (kind 0, neither house nor superweapon).
+        let Ok(id) = u64::try_from(attached.anchor) else {
+            continue;
+        };
+        if !decoration || id == 0 || attached.anchor >> 46 != 0 {
+            continue;
+        }
+        let look = looks.entry(id).or_default();
+        if let Some(rgb) = attached.tint {
+            let color = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
+            look.tint = Some((color, attached.intensity as f64 / 65536.0));
+        }
+        look.hidden |= attached.hide_anchor;
+    }
+    looks.retain(|_, look| look.tint.is_some() || look.hidden);
+    match_state.sim_runtime.set_local_looks(looks);
 }
 
 /// The map's `[VeraUI]` buttons clicked this frame run their `Command=` as
@@ -731,29 +881,73 @@ fn post_lines(state: &mut AppState, lines: Vec<(String, bool)>) {
     for (line, fault) in lines {
         if fault {
             let text = crate::i18n::tr_fill("VERA:ModuleStopped", &[("reason", &line)]);
+            let mut sounds = UiSounds::default();
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            );
             crate::app::input::messages::post_chat_line(
                 &state.platform,
                 &state.renderer,
                 &state.diag,
                 &state.frontend,
                 &mut state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                &state.persistence,
+                rules_source,
+                &state.shell_rules,
+                &state.strings,
+                &mut sounds,
+                &state.settings,
                 &name,
-                &text, [1.0, 0.4, 0.4]);
+                &text,
+                [1.0, 0.4, 0.4],
+            );
+            play_ui_sounds(
+                crate::app::shell_rules::active_rules(
+                    crate::app::shell_rules::RulesSource::of(
+                        state.frontend.shell_route,
+                        &state.frontend.screen,
+                    ),
+                    &state.shell_rules,
+                    &state.match_state.sim_runtime,
+                ),
+                state.process_assets.audio_catalog(),
+                &mut state.audio.sfx_player,
+                sounds,
+            );
         } else {
+            let mut sounds = UiSounds::default();
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            );
             crate::app::input::messages::post_chat_line(
                 &state.platform,
                 &state.renderer,
                 &state.diag,
                 &state.frontend,
                 &mut state.match_state,
-                &state.process_assets,
-                &mut state.audio.sfx_player,
-                &state.persistence,
+                rules_source,
+                &state.shell_rules,
+                &state.strings,
+                &mut sounds,
+                &state.settings,
                 &name,
-                &line, [1.0, 0.8, 0.4]);
+                &line,
+                [1.0, 0.8, 0.4],
+            );
+            play_ui_sounds(
+                crate::app::shell_rules::active_rules(
+                    crate::app::shell_rules::RulesSource::of(
+                        state.frontend.shell_route,
+                        &state.frontend.screen,
+                    ),
+                    &state.shell_rules,
+                    &state.match_state.sim_runtime,
+                ),
+                state.process_assets.audio_catalog(),
+                &mut state.audio.sfx_player,
+                sounds,
+            );
         }
     }
 }
@@ -884,24 +1078,23 @@ mod tests {
 
     #[test]
     fn a_map_layout_and_storage_key_are_read_from_the_map() {
-        let map = IniFile::from_str(
-            "[VeraUI]\nParts=Score\n[VeraUI.Score]\nType=Text\n[Basic]\nName=X\n[VeraWasm]\nStorageId=my-map\n",
-        );
-        let layout: Vec<_> = map
-            .section_names()
-            .into_iter()
-            .filter(|name| is_map_layout_section(name))
-            .collect();
-        assert_eq!(layout.len(), 2);
-        assert_eq!(
-            map.section_or_empty("VeraWasm").read_name("StorageId", 64),
-            Some("my-map")
-        );
+        use crate::assets::asset_manager::{AssetManager, test_support::TestDirectory};
+
+        let directory = TestDirectory::new("map-ui-sections");
+        let assets = AssetManager::from_loose_root_for_test(directory.path());
+        let map = IniFile::from_bytes(
+            b"[Alpha\xe9]\nValue=1\n[VeraUI]\nParts=Score\n[VeraUI.Score]\nType=Text\n[VeraWasm]\nStorageId=my-map\n",
+        )
+        .unwrap();
         let bundled = crate::map::source::LoadedMapSource::Bundled {
             logical_name: "Isle.map".to_owned(),
             payload_len: 8,
             source_sha256: String::new(),
         };
+        let sources = UiModuleSources::read(&assets, &map, &bundled);
+        let layout = sources.map_layout.unwrap();
+        assert_eq!(layout.section_names(), ["VeraUI", "VeraUI.Score"]);
+        assert_eq!(sources.map_storage_id, "my-map");
         assert_eq!(map_file_name(&bundled), "Isle.map");
     }
 }

@@ -163,17 +163,12 @@ pub mod phobos_sw_sidebar;
 pub mod phobos_warhead_anim;
 pub mod phobos_radiation;
 pub mod phobos_shields;
-/// Whether this binary compiles all the supported Phobos extensions. Whether
+/// False in every build: `phobos` is no Cargo feature, so the unported Phobos
+/// code still behind `cfg(feature = "phobos")` is compiled by no build. Whether
 /// Phobos plays in a game is the per-game switch [`ruleset::RuleSet::phobos`],
-/// decided from the game's data by [`phobos_switch`], which a build with this
-/// feature turns on in every game; this gates the `cfg(feature = "phobos")`
-/// sites not yet moved to that switch, and launch and network identity.
+/// decided from the game's data by [`phobos_switch`]; this marks the sites not
+/// yet moved to that switch, and launch and network identity.
 pub const PHOBOS_ENABLED: bool = cfg!(feature = "phobos");
-
-/// Whether this binary includes the NPBUG bug-fix extension. INIs cannot
-/// change it; builds without the feature keep every native path.
-pub const NPBUG_ENABLED: bool = cfg!(feature = "npbug");
-pub mod vera_ai;
 pub mod ares_switch;
 pub(crate) mod ares_prerequisites;
 pub(crate) mod ares_armor;
@@ -195,6 +190,7 @@ pub(crate) mod ares_firestorm;
 pub(crate) mod ares_prism_forwarding;
 pub mod ares_cloak_power;
 pub mod ares_mouse_cursor;
+pub mod ares_ui_settings;
 pub(crate) mod ares_veterancy;
 pub(crate) mod ares_production;
 pub(crate) mod ares_techno_type;
@@ -214,6 +210,7 @@ mod verax_switch_tests;
 pub mod compatibility;
 pub mod animation_sequence;
 pub mod art_data;
+pub mod art_problems;
 pub mod bridge_warheads;
 pub mod building_extra_power;
 pub mod building_light;
@@ -285,6 +282,7 @@ pub mod shp_vehicle_sequence;
 pub mod skirmish_colors;
 pub mod smudge_type;
 pub mod sound_ini;
+pub mod team_colors;
 pub mod theme_ini;
 pub(crate) mod superweapon_influence;
 pub mod superweapon_targeting;
@@ -294,7 +292,9 @@ pub mod team_ai_ini;
 pub mod terrain_asset_catalog;
 pub mod terrain_object_type;
 pub mod terrain_rules;
+pub(crate) mod theater;
 pub mod tiberium_type;
+pub mod vera_ai;
 pub mod voxel_anim_type;
 pub mod voxel_asset_catalog;
 mod voxel_model_plan;

@@ -250,8 +250,8 @@ macro_rules! map_driver {
                     WorkResult::Ready(response) | WorkResult::Download(Ok(response)) => response,
                     WorkResult::Download(Err(error)) => {
                         platform_await!(self.session_failed(error.clone(), output));
-                        match error {
-                            RequestFailure::Status(409 | 429) => Response::MapPending { transfer },
+                        match error.status() {
+                            409 | 429 => Response::MapPending { transfer },
                             _ => Response::MapFailure {
                                 transfer,
                                 retryable: matches!(error.status(), 0 | 500..=599),
@@ -275,10 +275,7 @@ macro_rules! map_driver {
                                 platform_await!(self.session_failed(error.clone(), output));
                                 Response::MapFailure {
                                     transfer,
-                                    retryable: matches!(
-                                        error,
-                                        RequestFailure::Status(0 | 409 | 429 | 500..=599)
-                                    ),
+                                    retryable: matches!(error.status(), 0 | 409 | 429 | 500..=599),
                                 }
                             }
                         }
