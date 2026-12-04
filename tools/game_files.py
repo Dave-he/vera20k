@@ -221,29 +221,37 @@ def prepare(source: Path, target: Path, root: Path = REPO, profile: str = 'fast'
     lines: list[str] = []
     if not source.is_dir():
         return [f'problem  {source} is not a folder'], False
-    if target.exists() and not (target / MARKER).is_file():
+    if target.is_symlink() or (target / MARKER).is_symlink() or (
+        target.exists() and not (target / MARKER).is_file()
+    ):
         return [f'problem  {target} exists and this tool did not make it; '
-                'choose another target or remove it yourself'], False
-    staging = target.with_name(target.name + '.staging')
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
-    lines += slim(source, staging)
-    required, optional, code = run_game_data_check(staging, profile, binary)
-    if code != 0:
-        shutil.rmtree(staging, ignore_errors=True)
-        lines.append('')
-        lines.append('the copy is missing required game data; nothing was changed')
-        lines.append('required:')
-        lines += [f'  missing  {issue}' for issue in required]
-        if optional:
-            lines.append('optional:')
-            lines += [f'  note     {issue}' for issue in optional]
-        return lines, False
-    if target.exists():
-        shutil.rmtree(target)
-    staging.rename(target)
-    (target / MARKER).write_text('prepared by tools.game_files\n', encoding='utf-8')
+                'choose another target'], False
+    source = find_game_folder(source).resolve()
+    target = target.resolve()
+    if source.is_relative_to(target) or target.is_relative_to(source):
+        return ['problem  the source and target must be separate folders'], False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.vera20k-prepare-', dir=target.parent) as scratch:
+        work = Path(scratch)
+        staging = work / 'staging'
+        lines += slim(source, staging)
+        required, optional, code = run_game_data_check(staging, profile, binary)
+        if code != 0:
+            lines += ['', 'the copy is missing required game data; nothing was changed', 'required:']
+            lines += [f'  missing  {issue}' for issue in required]
+            if optional:
+                lines += ['optional:', *(f'  note     {issue}' for issue in optional)]
+            return lines, False
+        (staging / MARKER).write_text('prepared by tools.game_files\n', encoding='utf-8')
+        previous = work / 'previous'
+        if target.exists():
+            target.rename(previous)
+        try:
+            staging.rename(target)
+        except OSError:
+            if previous.exists():
+                previous.rename(target)
+            raise
     lines.append('')
     lines.append(write_config(target, root))
     lines.append(f'required game-data checks passed')

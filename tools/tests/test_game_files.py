@@ -141,7 +141,7 @@ class PrepareTest(unittest.TestCase):
         self.assertFalse(ready)
         self.assertEqual((self.target / 'ra2md.mix').read_bytes(), b'the copy in use')
         self.assertFalse((self.root / 'config.toml').exists())
-        self.assertFalse(self.target.with_name(self.target.name + '.staging').exists())
+        self.assertEqual(list(self.base.glob('.vera20k-prepare-*')), [])
         self.assertIn('nothing was changed', '\n'.join(lines))
 
     def test_a_target_the_tool_did_not_make_is_refused_and_kept(self) -> None:
@@ -155,6 +155,9 @@ class PrepareTest(unittest.TestCase):
         self.assertIn('did not make it', '\n'.join(lines))
 
     def test_a_complete_source_replaces_the_folder_and_writes_the_config(self) -> None:
+        unrelated = self.target.with_name(self.target.name + '.staging')
+        unrelated.mkdir()
+        (unrelated / 'keep.txt').write_text('keep', encoding='utf-8')
         self.target.mkdir()
         (self.target / game_files.MARKER).write_text('prepared by tools.game_files\n',
                                                      encoding='utf-8')
@@ -167,6 +170,7 @@ class PrepareTest(unittest.TestCase):
         written = (self.root / 'config.toml').read_text(encoding='utf-8')
         self.assertIn(str(self.target.resolve().as_posix()), written)
         self.assertIn('required game-data checks passed', '\n'.join(lines))
+        self.assertEqual((unrelated / 'keep.txt').read_text(encoding='utf-8'), 'keep')
 
 
 class FindGameFolderTest(unittest.TestCase):
