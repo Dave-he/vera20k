@@ -104,6 +104,10 @@ fn prepare_saved(
 
 #[test]
 fn wallet_survives_prepared_load_and_active_cancellation() {
+    crate::test_fixture::on_game_stack(wallet_survives_prepared_load_and_active_cancellation_body);
+}
+
+fn wallet_survives_prepared_load_and_active_cancellation_body() {
     let rules = factory_rules();
     let mut saved = load_fixture_simulation(true);
     saved.intern_rule_type_ids(&rules);
@@ -147,14 +151,17 @@ fn wallet_survives_prepared_load_and_active_cancellation() {
         .set_buildings_for_test(1);
     // Execute the build start before saving: it constructs the held graph and
     // arms its timer. A queue kernel alone is intentionally not a running build.
-    assert!(crate::sim::production::enqueue_by_type(
-        &mut saved,
-        &rules,
-        "Americans",
-        "PARENT",
-        &mut crate::sim::world::FrameEffects::default(),
-        false,
-    ));
+    assert!(
+        crate::sim::production::enqueue_by_type(
+            &mut saved,
+            &rules,
+            "Americans",
+            "PARENT",
+            &mut crate::sim::world::FrameEffects::default(),
+            false,
+        )
+        .is_ok()
+    );
     // Seed a partially paid held object, then exercise a different live credit
     // writer before saving. The old factory balance could be stale at this edge.
     for _ in 0..5 {
@@ -239,7 +246,7 @@ fn wallet_survives_prepared_load_and_active_cancellation() {
         &runtime.resources.rules,
         "Americans",
         crate::sim::production::ProductionCancellation::Type {
-            type_id: "PARENT",
+            type_id: "PARENT".into(),
             naval: false
         },
         false,
@@ -431,7 +438,7 @@ fn factory_restore_preserves_supported_held_states_and_constructor_graphs() {
                     entity.in_playfield(),
                     entity.techno_ctor_random_word(),
                     entity.seldom.spawn_owner_id,
-                    entity.spawn_manager.as_ref().map(|manager| {
+                    entity.spawn_manager().map(|manager| {
                         manager
                             .slots()
                             .iter()
@@ -439,7 +446,20 @@ fn factory_restore_preserves_supported_held_states_and_constructor_graphs() {
                             .collect::<Vec<_>>()
                     }),
                     entity.seldom.slave.owner(),
-                    entity.slave_manager.clone(),
+                    entity.slave_manager().cloned().map(|mut manager| {
+                        // SlaveManagerClass::Load (0x6B11AC) leaves the worker
+                        // graph and its timers intact and starts the AI timer due.
+                        manager.set_for_test(
+                            manager.state(),
+                            manager.frame(),
+                            manager.nodes().to_vec(),
+                            crate::sim::timer::CdTimer::started(
+                                saved.session().binary_frame() as i32,
+                                0,
+                            ),
+                        );
+                        manager
+                    }),
                 )
             })
             .collect();
@@ -480,13 +500,13 @@ fn factory_restore_preserves_supported_held_states_and_constructor_graphs() {
                     entity.in_playfield(),
                     entity.techno_ctor_random_word(),
                     entity.seldom.spawn_owner_id,
-                    entity.spawn_manager.as_ref().map(|manager| manager
+                    entity.spawn_manager().map(|manager| manager
                         .slots()
                         .iter()
                         .map(|slot| slot.spawn())
                         .collect::<Vec<_>>()),
                     entity.seldom.slave.owner(),
-                    entity.slave_manager.clone(),
+                    entity.slave_manager().cloned(),
                 ))
                 .collect::<Vec<_>>(),
             identities,
@@ -657,8 +677,7 @@ fn factory_restore_rejects_inconsistent_roots() {
                 let manager = saved
                     .entity_mut_for_test(parent)
                     .unwrap()
-                    .slave_manager
-                    .as_mut()
+                    .slave_manager_mut_for_test()
                     .unwrap();
                 let mut nodes = manager.nodes().to_vec();
                 nodes[0].set_slave_for_test(Some(parent));

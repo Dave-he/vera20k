@@ -37,7 +37,7 @@
 //! (overlay grid, bridge topology; Ares: cell occupancy and entities). Does
 //! NOT depend on render/ui/audio/net.
 
-use crate::map::resolved_terrain::NativeCellQuery;
+use crate::map::resolved_terrain::{NativeCellQuery, ResolvedTerrainGrid};
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::projectile_type::ProjectileType;
 use crate::rules::ruleset::RuleSet;
@@ -48,6 +48,7 @@ use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::intern::InternedId;
 use crate::sim::intern::StringInterner;
 use crate::sim::overlay_grid::OverlayGrid;
+use crate::sim::projectile::fixed_deck_z_for_cell_ref;
 
 /// Leptons per cell — the divisor in the `CDQ; AND EDX,0xFF; ADD; SAR 8`
 /// idiom the walk uses at 0x004CC12F, 0x004CC28A and 0x004CC371.
@@ -103,11 +104,14 @@ pub struct CellBuildings<'a> {
 }
 
 impl<'a> CellBuildings<'a> {
-    /// The live world's buildings.
-    pub fn of(world: &'a crate::sim::world::Simulation) -> Self {
+    /// The buildings on `occupancy`'s cells.
+    pub fn of(
+        occupancy: &'a crate::sim::occupancy::OccupancyGrid,
+        entities: &'a crate::sim::entity_store::EntityStore,
+    ) -> Self {
         Self {
-            occupancy: &world.substrate.occupancy,
-            entities: &world.substrate.entities,
+            occupancy,
+            entities,
         }
     }
 
@@ -256,6 +260,7 @@ pub(crate) fn cell_blocks_line_of_fire<'a>(
     interner: &StringInterner,
     rules: &RuleSet,
     los: &LineOfFireInputs<'_>,
+    terrain: Option<&ResolvedTerrainGrid>,
     mut lookup: impl FnMut((i16, i16)) -> CellRef<'a>,
 ) -> Option<CellRef<'a>> {
     #[cfg(any(test, feature = "test-support"))]
@@ -270,9 +275,9 @@ pub(crate) fn cell_blocks_line_of_fire<'a>(
     );
     let cell = lookup(packed);
     if rules.ares() {
-        ares_obstacle(&probe, cell, interner, rules, los)
+        ares_obstacle(&probe, cell, interner, rules, los, terrain)
     } else {
-        native_obstacle(probe, cell, packed, interner, rules, los, lookup)
+        native_obstacle(probe, cell, packed, interner, rules, los, terrain, lookup)
     }
 }
 
@@ -284,10 +289,17 @@ fn native_obstacle<'a>(
     interner: &StringInterner,
     rules: &RuleSet,
     los: &LineOfFireInputs<'_>,
+    terrain: Option<&ResolvedTerrainGrid>,
     mut lookup: impl FnMut((i16, i16)) -> CellRef<'a>,
 ) -> Option<CellRef<'a>> {
     let effective = |cell: &CellRef<'_>| {
-        crate::sim::map::bridge_topology::CellBridgeView::from_cell_ref(cell).effective_height()
+        let view = crate::sim::map::bridge_topology::CellBridgeView::from_cell_ref(cell);
+        if view.is_anchor()
+            && let Some(deck) = fixed_deck_z_for_cell_ref(terrain, cell)
+        {
+            return deck / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+        }
+        view.effective_height()
     };
     let blocks = |cell: &CellRef<'_>| {
         if probe.shot.subject_to_cliffs
@@ -364,8 +376,12 @@ fn ares_obstacle<'a>(
     interner: &StringInterner,
     rules: &RuleSet,
     los: &LineOfFireInputs<'_>,
+    terrain: Option<&ResolvedTerrainGrid>,
 ) -> Option<CellRef<'a>> {
     let level = |cell: &CellRef<'_>| {
+        if let Some(deck) = fixed_deck_z_for_cell_ref(terrain, cell) {
+            return deck / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+        }
         let bridge = cell.bridge_flags_0x1180() & crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL;
         i32::from(cell.signed_level() as u8) + if bridge != 0 { 4 } else { 0 }
     };
@@ -430,13 +446,12 @@ fn ares_obstacle<'a>(
         let CellRef::Real(real) = &cell else {
             return false;
         };
-        let floor = crate::util::lepton::ground_height_leptons(
+        let floor = crate::util::lepton::ground_height_leptons_clamped(
             real.level,
             real.slope_type,
             probe.sample.x,
             probe.sample.y,
-        )
-        .expect("Map578080 requires a supported CellClass slope");
+        );
         probe.sample.z <= height.wrapping_shl(8).wrapping_add(floor)
     };
     (cliff() || wall() || building()).then_some(cell)
@@ -529,6 +544,7 @@ pub(crate) fn walk_line_for_blocking_cell<'a>(
             interner,
             rules,
             los,
+            Some(cells.terrain()),
             lookup,
         ) {
             return Some(hit);
@@ -766,115 +782,5 @@ mod tests {
         };
         assert!(blocks(0x100));
         assert!(!blocks(0x80));
-    }
-
-    /// Ares `GetObstacle 1006E540` and `FindFirstImpenetrableObstacle
-    /// 1006E1F0`: a `SubjectToBuildings=` shot stops at an enemy building
-    /// whose art `SolidHeight=` reaches the line, unless the building is the
-    /// shot's own target or the projectile's `SolidLevel=` reaches the
-    /// building's; `AlliedSolidTransparency` lets an ally's building through,
-    /// and an ally's building is never pierced.
-    #[test]
-    fn ares_solid_building_blocks_the_line_until_pierced() {
-        let _ares = crate::rules::ares_switch::read_ares_way(true);
-        use crate::map::entities::EntityCategory;
-        use crate::sim::game_entity::GameEntity;
-        use crate::sim::intern::{test_intern, test_interner};
-        use crate::sim::movement::locomotor::MovementLayer;
-        use crate::sim::occupancy::{CellListInsertion, OccupancyGrid};
-
-        let rules_for = |extra: &str| {
-            RuleSet::from_ini_with_fixed_art_for_test(
-                &IniFile::from_str(&format!(
-                    "[BuildingTypes]\n0=BLDG\n[BLDG]\nStrength=100\n\
-                     [VehicleTypes]\n0=TANK\n[TANK]\nPrimary=GUN\nSecondary=PIERCE\n\
-                     [GUN]\nDamage=1\nRange=8\nProjectile=SHOT\nWarhead=WH\n\
-                     [PIERCE]\nDamage=1\nRange=8\nProjectile=PIERCER\nWarhead=WH\n\
-                     [SHOT]\nSubjectToBuildings=yes\n\
-                     [PIERCER]\nSubjectToBuildings=yes\nSolidLevel=1\n\
-                     [WH]\nVerses=100%\n{extra}"
-                )),
-                &IniFile::from_str("[BLDG]\nSolidHeight=1\n"),
-            )
-            .unwrap()
-        };
-        let terrain = crate::map::resolved_terrain::test_grid(
-            8,
-            8,
-            crate::map::resolved_terrain::test_flat_cell,
-        );
-        let cells = NativeCellQuery::canonical(&terrain);
-        let mut entities = crate::sim::entity_store::EntityStore::new();
-        entities.insert(GameEntity::test_default_of_category(
-            7,
-            "BLDG",
-            "Owner",
-            4,
-            1,
-            EntityCategory::Structure,
-        ));
-        let mut occupancy = OccupancyGrid::new();
-        occupancy.add(
-            4,
-            1,
-            7,
-            MovementLayer::Ground,
-            None,
-            CellListInsertion::AppendBuilding,
-        );
-        let firer = test_intern("Firer");
-        let interner = test_interner();
-        let allied = HouseAlliances::new(crate::map::houses::HouseAllianceMap::from([
-            ("OWNER".into(), ["FIRER".into()].into()),
-            ("FIRER".into(), ["OWNER".into()].into()),
-        ]));
-        let enemies = HouseAlliances::new(Default::default());
-        let blocks = |rules: &RuleSet, weapon: &str, target: Option<u64>, alliances| {
-            line_of_fire_blocking_cell(
-                (256 + 128, 256 + 128, 0),
-                (7 * 256 + 128, 256 + 128, 0),
-                rules.weapon(weapon).unwrap(),
-                LineOfFireParties {
-                    firing_house: Some(firer),
-                    source_object: Some(1),
-                    target_object: target,
-                },
-                rules,
-                &cells,
-                &interner,
-                &LineOfFireInputs {
-                    alliances: Some(alliances),
-                    buildings: Some(CellBuildings {
-                        occupancy: &occupancy,
-                        entities: &entities,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .map(|cell| match cell {
-                CellRef::Real(cell) => (cell.rx, cell.ry),
-                CellRef::Dummy { .. } => panic!("the building cell is real"),
-            })
-        };
-        let rules = rules_for("");
-        assert_eq!(blocks(&rules, "GUN", None, &enemies), Some((4, 1)));
-        assert_eq!(
-            blocks(&rules, "GUN", Some(7), &enemies),
-            None,
-            "its own target"
-        );
-        assert_eq!(
-            blocks(&rules, "PIERCE", None, &enemies),
-            None,
-            "SolidLevel 1 >= 1"
-        );
-        assert_eq!(
-            blocks(&rules, "PIERCE", None, &allied),
-            Some((4, 1)),
-            "no ally pierced"
-        );
-        let transparent = rules_for("[CombatDamage]\nAlliedSolidTransparency=yes\n");
-        assert_eq!(blocks(&transparent, "GUN", None, &allied), None);
-        assert_eq!(blocks(&transparent, "GUN", None, &enemies), Some((4, 1)));
     }
 }

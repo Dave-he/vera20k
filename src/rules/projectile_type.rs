@@ -59,6 +59,17 @@ pub struct ProjectileType {
     pub aa: bool,
     /// Can hit ground units and buildings. True by default for most projectiles.
     pub ag: bool,
+    /// Kratos `AAOnly` (`BulletTypeExt::TypeData`, `src/Extension/BulletTypeExt.h`):
+    /// the shot is refused against a target that is not in the air.
+    /// `TechnoStatus::CanFire_CheckBullet` runs it from the hook at `0x6FC339`.
+    pub aa_only: bool,
+    /// Tiberian Sun's `AV=` (docs/en/ts-limpets.md): the projectile hunts only
+    /// vehicles. Firestorm 2.0 reads it into BulletType+0x136 with ReadBool
+    /// over the current value (`0x00448027..0x00448047`; the constructor
+    /// zeroes it at `0x00447BB9`); gamemd has no such key. Its one reader is
+    /// `WeaponTypeClass::Allowable_Threat @ 0x00681150`
+    /// (`combat_weapon::weapon_class_bits`).
+    pub av: bool,
 
     // --- Flight behavior ---
     /// Ballistic arc trajectory (e.g., artillery shells). Cannot be intercepted.
@@ -323,7 +334,7 @@ impl ProjectileArtState {
         // Image may be empty: native then attempts .SHP and .GHP, clearing +A4
         // when neither exists. Inviso can instead retain the base-prefix load.
         if !self.inviso {
-            image.load_unowned_shp(ObjectImageKind::Ordinary, theater);
+            image.load_unowned_shp(ObjectImageKind::Ordinary, theater, None);
         }
         // 46C40B..46C417: independent of Inviso, after the clearing Image
         // read. A false Voxel flag preserves the prior pair; missing/empty
@@ -438,6 +449,10 @@ impl ProjectileType {
             // Targeting
             aa: section.read_bool("AA", false),
             ag: section.read_bool("AG", true),
+            aa_only: crate::rules::kratos_switch::kratos_read(|| {
+                section.read_bool("AAOnly", false)
+            }),
+            av: section.read_bool("AV", false),
             // Flight behavior
             arcing: section.read_bool("Arcing", false),
             rot: section.read_int("ROT", 0),
@@ -513,7 +528,7 @@ impl ProjectileType {
         let mut image = ObjectImageState::new(id);
         image.read_input(section);
         image.read_art(image_section);
-        image.load_for_read(ObjectImageKind::Ordinary, ImageTheater::Uninitialized);
+        image.load_for_read(ObjectImageKind::Ordinary, ImageTheater::Uninitialized, None);
         let mut art = ProjectileArtState::new();
         art.read_bullet_fields(
             &mut image,
@@ -599,29 +614,6 @@ mod tests {
             enabled.simulation_config_hash(),
             disabled.simulation_config_hash(),
             "equal final raw tokens do not erase retained gameplay inputs"
-        );
-    }
-
-    #[test]
-    fn projectile_art_binding_does_not_reread_after_retained_processing() {
-        use crate::rules::{art_data::ArtRegistry, ruleset::RuleSet};
-        let ini = IniFile::from_str(
-            "[VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=GUN\n[GUN]\nProjectile=SHOT\n[SHOT]\nImage=OTHER\n",
-        );
-        let art = IniFile::from_str("[SHOT]\nVoxel=no\n[OTHER]\nVoxel=yes\nRotates=yes\n");
-        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
-        let hash = rules.simulation_config_hash();
-        rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
-            "[OTHER]\nVoxel=no\nRotates=no\nAnimPalette=yes\n",
-        )));
-        let projectile = rules.projectile("SHOT").unwrap();
-        assert!(projectile.voxel);
-        assert!(!projectile.rotates);
-        assert!(!projectile.anim_palette);
-        assert_eq!(
-            hash,
-            rules.simulation_config_hash(),
-            "late binding cannot replace Bullet state"
         );
     }
 

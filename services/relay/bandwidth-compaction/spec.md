@@ -123,7 +123,7 @@
 每条 entry 以一个标签字节开头：
 
 ```
-tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE、11 DESYNC，其他值 Malformed）
+tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE、11 DESYNC、13 SPEED，其他值 Malformed）
          bit4..5  帧号编码：0 = 与上一条相同（第一条与 base_frame 相同）；1 = 上一条 + 1；2 = 后跟 varint 增量（上一条 + d，d ≥ 2）；3 保留（Malformed）
          bit6     仅 BATCH：1 = 批次 ID 是"本包内同一来源上一条 BATCH 的 ID + 1"；0 = 后跟 varint 绝对值
          bit7     保留，必须为 0
@@ -139,6 +139,7 @@ tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE
 | PAUSE（9） | `[epoch varint][paused u8][source u8]` |
 | RATE（10） | `[fps u16][source u8]` |
 | DESYNC（11） | `[sample_frame u32][outlier u8][checksum u32][other u8][checksum u32]` |
+| SPEED（13，VERA） | `[fps u16][source u8]`：玩家设定的游戏速度（relay README "Speed"） |
 
 ### 5.3 解码规则（任何一条不满足，整个 PACK 按 Malformed 丢弃）
 
@@ -248,9 +249,11 @@ tag u8:  bit0..3  kind（3 BATCH、4 FRAME_END、5 DEPARTURE、9 PAUSE、10 RATE
 
 **残余风险（已接受）：**
 - 路径外的攻击者看不到会话 ID，要同时猜中 32 位会话 ID 和 32 位 tag，成功率 2⁻⁶⁴，实际不可行。
-- 路径上的攻击者能看到会话 ID，只需猜 tag。按中继的入口总预算（每秒 16384 个包）全部用来猜同一个会话，期望约 3 天猜中一次，期间会持续触发告警。真正处在路径上的攻击者本来就能丢弃或延迟这名玩家的包，这一项不额外增加它能造成的破坏。
+- 路径上的攻击者能看到会话 ID，只需猜 tag，每个包猜中的概率是 2⁻³²。已知会话上 tag 错误的包不计入任何预算（规则 2；`services/relay/README.md` 里每秒 16384 个包的入口预算只计通过认证的包），所以猜测速度只受中继单线程收包和 HMAC 校验的速度限制。远高于入口预算的猜测流量还会挤占这台中继上所有房间的收包；`authentication` 和 `session_alerts` 会记录它，但不会拦下任何包。
+- 猜中一次，攻击者就得到一个以这名玩家身份通过认证、内容由它决定的数据报：可以是 LEAVE（这名玩家离开，不能撤销）；可以是带明文批次的 UPLINK（以这名玩家的身份下指令，§3.1）；可以把这一跳的端点改到别的地址（§6.2）；也可以带一个很大的序号，让重放窗口跳过去，之后这一跳的合法包都按重放丢弃，直到续期换了新会话。这比丢弃或延迟包的破坏更大。
+- 这一项暂时接受，是否处理由维护者决定。可选的做法有两种：在下一次信封格式变更时把 `HOP_TAG_LEN` 改成 8（新旧版本不能互通，需要版本门槛）；或者按会话设失败上限，超出后丢弃（违背上面"不做任何会丢弃合法包的限速"）。
 
-MAC 长度是一个常量 `HOP_TAG_LEN`。想要更大的安全余量时改成 8 即可，格式其他部分不变。
+MAC 长度是一个常量 `HOP_TAG_LEN`。改成 8 时格式其他部分不变，但这是信封格式变更，见上一条。
 
 ---
 
@@ -295,6 +298,7 @@ MAC 长度是一个常量 `HOP_TAG_LEN`。想要更大的安全余量时改成 8
 - ERROR（event 6）：`[6][code u8][expected varint]`。
 - ordering READY（event 0）、PAUSE_STATUS（event 8）里的 u64 字段同样改为 varint。
 - READY_REQUEST、PULL、PAUSE、LEAVE 等请求里的 u64 字段同样改为 varint。
+- VERA 的 SPEED 请求（request 9）`[9][request_id varint][fps u16]` 和 SPEED_STATUS（event 16）`[16][supported u32][active u32][request_id varint][refused u8]` 一开始就用 varint（relay README "Speed"）。
 - 证书（66 / 67 B）和开局协议摘要（32 B）保持定长。
 
 ---
@@ -316,7 +320,7 @@ MAC 长度是一个常量 `HOP_TAG_LEN`。想要更大的安全余量时改成 8
 | 中继读取指令 | 读不到 | 能读到（已接受） |
 | 中继伪造或篡改指令 | 做不到：端到端认证 | 能做到：中继必须被信任 |
 | 路径外的第三方伪造上行或下行包 | 32 B HMAC | 要同时猜中会话 ID 和 4 B tag，成功率 2⁻⁶⁴ |
-| 路径上（能看到会话 ID）的第三方伪造 | 32 B HMAC | 4 B tag；按中继入口总预算全部用来猜，期望约 3 天猜中一次，期间持续告警（§6.4） |
+| 路径上（能看到会话 ID）的第三方伪造 | 32 B HMAC | 4 B tag；见 §6.4 的残余风险 |
 | 利用限速踢人 | 不适用 | 不存在：没有任何会丢弃合法包的限速（§6.4） |
 | 路径上的攻击者抢先转发，把推送流转走 | 新地址先走 CHALLENGE 验证 | 能暂时转走，直到客户端下一个包把端点改回来（§6.2，已接受） |
 | 重放 | 重放窗口 | 不变 |

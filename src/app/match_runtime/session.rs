@@ -100,7 +100,7 @@ enum ModeHolder {
     World,
 }
 
-/// Also each row of the online options' `vacancies` (docs/lobby-protocol.md),
+/// Also each row of the online options' `vacancies` (docs/en/lobby-protocol.md),
 /// whose lobby refuses any other value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,7 +196,7 @@ pub(crate) struct PeerChoicesChange {
 
 /// Decoded full-options fields5E4F97..5E513F. Filename remains solely in
 /// the launch; player_capacity is rawA8BB0C, not effective831700 row capacity.
-/// Online it is the options' `map_metadata` (docs/lobby-protocol.md), whose
+/// Online it is the options' `map_metadata` (docs/en/lobby-protocol.md), whose
 /// lobby refuses any other key.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NetworkMapMetadata {
@@ -444,9 +444,17 @@ pub(crate) struct MatchSession {
     /// (`0x004C7F4F`) the event value. FF reads it at init and Resume;
     /// MaxAhead pacing is transport.
     latency_fudge: i32,
+    /// PregameSetup 0x005E74D4 writes process staging A8E960. Campaign map
+    /// reads and player saves change the live Scenario field independently.
+    staged_tiberium: crate::sim::scenario_session::TiberiumFlags,
     /// FF Resume's two event limiters (`0xA8EE40` latency, `0xA8EE30`
     /// speed): function statics that outlive every menu and match.
     pause_event_limiters: PauseEventLimiters,
+    /// Number of matches finished this session — the score screen's `Game: n`.
+    /// gamemd increments the same counter as it tears the scenario down.
+    finished_games: u32,
+    /// Process-lifetime monotonic identity source; zero is permanently reserved.
+    next_match_correlation: u64,
 }
 
 /// One native wall-clock countdown `{start, clock, duration}` in 16 ms
@@ -511,12 +519,40 @@ impl Default for MatchSession {
             multiplayer_settings_initialized: false,
             lobby_color_count: crate::skirmish_launch::HOUSE_COLOR_COUNT,
             latency_fudge: 0,
+            staged_tiberium: crate::sim::scenario_session::TiberiumFlags::COLD,
             pause_event_limiters: PauseEventLimiters::default(),
+            finished_games: 0,
+            next_match_correlation: 1,
         }
     }
 }
 
 impl MatchSession {
+    /// A match finished: count it for the score screen's `Game: n`.
+    pub(crate) fn finish_game(&mut self) {
+        self.finished_games = self.finished_games.saturating_add(1);
+    }
+
+    /// The score screen's `Game: n`: the matches finished this session.
+    pub(crate) fn finished_games(&self) -> u32 {
+        self.finished_games
+    }
+
+    /// The next match's process-lifetime identity
+    /// ([`crate::app::match_bootstrap::allocate_match_correlation`]).
+    pub(crate) fn next_match_correlation(
+        &mut self,
+    ) -> Result<
+        crate::app::match_bootstrap::MatchCorrelationId,
+        crate::app::match_bootstrap::MatchCorrelationError,
+    > {
+        crate::app::match_bootstrap::allocate_match_correlation(&mut self.next_match_correlation)
+    }
+
+    pub(crate) fn staged_tiberium(&self) -> crate::sim::scenario_session::TiberiumFlags {
+        self.staged_tiberium
+    }
+
     /// SessionClass__ReadMultiPlayerSettings 698161..6981DA consumes a Main
     /// RandomRanged(0,32768) before reading PortPool, even with an explicit
     /// PortPool key. Keep this shared stream effect at its process lifetime.
@@ -681,6 +717,12 @@ impl MatchSession {
             .opponents
             .sort_by_key(|opponent| opponent.raw_slot_index);
         launch.use_live_house_rows();
+        // A Teams count this build does not offer leaves Teams Off, so the
+        // session never holds a count the room cannot seat.
+        launch.options.teams = launch
+            .options
+            .teams
+            .filter(|teams| crate::skirmish_launch::ROOM_TEAMS.contains(teams));
         let network = self.network.as_mut().expect("network mode owns a visit");
         anyhow::ensure!(
             !matches!(network.phase, NetworkPhase::Frozen { .. }),
@@ -780,6 +822,18 @@ impl MatchSession {
             })
     }
 
+    /// VERA: whether the network match in setup or started seats a house
+    /// the computer runs, for the AI INI its rules agreement compares
+    /// (`shell_network_setup::agreement::local`): a campaign room always,
+    /// else its launch says (`SkirmishLaunchSession::seats_computers`). Its
+    /// load answers alike (`LoadingStartup::ai_file`).
+    pub(crate) fn network_seats_computers(&self) -> bool {
+        self.campaign_room().is_some()
+            || self
+                .network_setup()
+                .is_none_or(SkirmishLaunchSession::seats_computers)
+    }
+
     pub(crate) fn network_setup(&self) -> Option<&SkirmishLaunchSession> {
         match &self.network.as_ref()?.phase {
             NetworkPhase::Lobby { .. } => None,
@@ -789,6 +843,20 @@ impl MatchSession {
             }
             NetworkPhase::CooperativeRound { launch, .. } => Some(launch),
         }
+    }
+
+    /// VERA: the Options switches a network match plays and its start
+    /// agreement digests. A co-op campaign plays the original game's; a room
+    /// plays its setup's `HostRules`: its host's, none in Quick Match
+    /// (`live_service` drops what its host sends), each player's own in a
+    /// launcher's room. None before a setup; Err for a host's retired rules.
+    pub(crate) fn network_personal_rules(
+        &self,
+    ) -> Option<Result<crate::rules::personal_rules::PersonalRules, String>> {
+        if self.campaign_room().is_some() {
+            return Some(Ok(Default::default()));
+        }
+        Some(self.network_setup()?.options.host_rules.personal_rules())
     }
 
     pub(crate) fn network_authored_start(

@@ -38,7 +38,7 @@ pub(in crate::app::input) fn infantry_garrisons(
     )
 }
 
-fn infantry_garrisons_with(
+pub(super) fn infantry_garrisons_with(
     sim: &crate::sim::world::Simulation,
     control: &ControlProjection<'_>,
     rules: &crate::rules::ruleset::RuleSet,
@@ -66,7 +66,7 @@ fn infantry_garrisons_with(
             modifier,
             force_move_key,
         ) != Some(ObjectKeyAction::ToggleSelect)
-        && crate::sim::passenger::can_enter_transport(sim, rules, actor_id, building_id)
+        && sim.can_enter_transport(rules, actor_id, building_id)
 }
 
 /// The garrison orders of the `selected` objects [`infantry_garrisons`]

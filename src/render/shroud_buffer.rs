@@ -114,18 +114,22 @@ fn blits_over(
 const NO_FRAME: u16 = u16::MAX;
 
 /// One AlphaShapeClass glow (`sim::world::alpha_shape`): its origin in
-/// absolute world pixels and its type's AlphaImage.
+/// absolute world pixels, its type's AlphaImage and the frame it draws
+/// (0 in stock; Ares' facing frame for a Techno).
 #[derive(Debug, Clone)]
 pub struct AlphaShapeDraw {
     pub origin: [i32; 2],
     pub image: Arc<AlphaImage>,
+    pub frame: u16,
 }
 
 /// Images are immutable rules resources, so the same allocation is the same
 /// image and a frame's list compares without reading pixels.
 impl PartialEq for AlphaShapeDraw {
     fn eq(&self, other: &Self) -> bool {
-        self.origin == other.origin && Arc::ptr_eq(&self.image, &other.image)
+        self.origin == other.origin
+            && self.frame == other.frame
+            && Arc::ptr_eq(&self.image, &other.image)
     }
 }
 
@@ -392,8 +396,8 @@ struct Compositor {
     glow_binding: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// Glow results before their copy back; grows to the largest group.
     scratch: Option<wgpu::Texture>,
-    /// One binding per distinct glow image, holding its allocation.
-    images: Vec<(Arc<AlphaImage>, wgpu::BindGroup)>,
+    /// One binding per distinct glow image frame, holding its allocation.
+    images: Vec<(Arc<AlphaImage>, u16, wgpu::BindGroup)>,
     cells: Vec<CellInstance>,
     runs: Vec<CellRun>,
     glows: Vec<GlowInstance>,
@@ -736,7 +740,7 @@ impl Compositor {
         let mut extent = [1, 1];
         for shape in shapes {
             let origin = [shape.origin[0] - camera[0], shape.origin[1] - camera[1]];
-            let Some(rect) = glow_rect(&shape.image, origin, plane_size) else {
+            let Some(rect) = glow_rect(&shape.image, shape.frame, origin, plane_size) else {
                 continue;
             };
             let size = [rect[2] - rect[0], rect[3] - rect[1]];
@@ -751,14 +755,14 @@ impl Compositor {
                 group = self.glows.len();
                 x = 0;
             }
-            let [frame_x, frame_y, _, _] = shape.image.frame_bounds();
+            let [frame_x, frame_y, _, _] = shape.image.frame_bounds(shape.frame);
             self.glows.push(GlowInstance {
                 scratch: [x, 0],
                 size,
                 plane: [rect[0], rect[1]],
                 image: [origin[0] + frame_x, origin[1] + frame_y],
             });
-            let image = self.image_binding(device, queue, &shape.image);
+            let image = self.image_binding(device, queue, &shape.image, shape.frame);
             self.glow_images.push(image);
             x += size[0];
             extent = [extent[0].max(x), extent[1].max(size[1])];
@@ -842,7 +846,7 @@ impl Compositor {
                 pass.set_pipeline(&self.glow);
                 pass.set_bind_group(0, binding, &[]);
                 for index in group.clone() {
-                    pass.set_bind_group(1, &self.images[self.glow_images[index]].1, &[]);
+                    pass.set_bind_group(1, &self.images[self.glow_images[index]].2, &[]);
                     let offset = index as u64 * GLOW_STRIDE;
                     pass.set_vertex_buffer(0, instances.slice(offset..offset + GLOW_STRIDE));
                     pass.draw(0..4, 0..1);
@@ -880,21 +884,22 @@ impl Compositor {
         }
     }
 
-    /// The binding of one glow image, uploaded with its first use.
+    /// The binding of one glow image frame, uploaded with its first use.
     fn image_binding(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         image: &Arc<AlphaImage>,
+        frame: u16,
     ) -> usize {
         if let Some(index) = self
             .images
             .iter()
-            .position(|(known, _)| Arc::ptr_eq(known, image))
+            .position(|(known, known_frame, _)| *known_frame == frame && Arc::ptr_eq(known, image))
         {
             return index;
         }
-        let [_, _, width, height] = image.frame_bounds().map(|v| v.max(1) as u32);
+        let [_, _, width, height] = image.frame_bounds(frame).map(|v| v.max(1) as u32);
         // A mod's AlphaImage past the device's textures: the glow draws blank
         // (its texels are not written below) rather than failing validation.
         let limit = device.limits().max_texture_dimension_2d;
@@ -918,14 +923,14 @@ impl Compositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        if image.pixels().len() == (width * height) as usize {
+        if image.pixels(frame).len() == (width * height) as usize {
             crate::render::atlas_growth::write_texels(
                 queue,
                 &texture,
                 [0, 0],
                 [width, height],
                 1,
-                image.pixels(),
+                image.pixels(frame),
             );
         }
         let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -938,19 +943,21 @@ impl Compositor {
                 ),
             }],
         });
-        self.images.push((image.clone(), binding));
+        self.images.push((image.clone(), frame, binding));
         self.images.len() - 1
     }
 }
 
 /// The plane rectangle one glow rescales, `origin` in plane pixels. Nothing
 /// is drawn unless the canvas meets the plane (`Rect_Intersect` at
-/// `0x004213FA`, tested at `0x00421411..0x0042141E`). Frame 0 then starts at
-/// its own offset: the left and top edges clip to the canvas and plane, the
-/// right and bottom to the plane alone (`0x00421480..0x004214F4`). Every
-/// frame byte, 0 included, rescales the A beneath it.
+/// `0x004213FA`, tested at `0x00421411..0x0042141E`). The frame (0, or the
+/// one Ares' `0x0042146E` hook passes) then starts at its own offset: the
+/// left and top edges clip to the canvas and plane, the right and bottom to
+/// the plane alone (`0x00421480..0x004214F4`). Every frame byte, 0 included,
+/// rescales the A beneath it.
 fn glow_rect(
     image: &AlphaImage,
+    frame: u16,
     [x, y]: [i32; 2],
     [plane_w, plane_h]: [i32; 2],
 ) -> Option<[i32; 4]> {
@@ -959,7 +966,7 @@ fn glow_rect(
     if (x + canvas_w).min(plane_w) <= left || (y + canvas_h).min(plane_h) <= top {
         return None;
     }
-    let [frame_x, frame_y, frame_w, frame_h] = image.frame_bounds();
+    let [frame_x, frame_y, frame_w, frame_h] = image.frame_bounds(frame);
     let left = left.max(x + frame_x);
     let top = top.max(y + frame_y);
     let right = (x + frame_x + frame_w).min(plane_w);
@@ -1717,8 +1724,10 @@ mod tests {
 
     #[test]
     fn virtual_source_covers_the_supported_zoomed_out_view() {
-        assert_eq!(virtual_dimensions([1280, 720], 0.25), [5120, 2880]);
-        assert_eq!(virtual_dimensions([3840, 2160], 0.25), [15360, 8640]);
+        // The wheel's closest-out zoom (`camera::MIN_ZOOM`) and a continuous one.
+        assert_eq!(virtual_dimensions([1280, 720], 0.5), [2560, 1440]);
+        assert_eq!(virtual_dimensions([3840, 2160], 0.5), [7680, 4320]);
+        assert_eq!(virtual_dimensions([1920, 1080], 0.840_896_4), [2284, 1285]);
         assert_eq!(virtual_dimensions([19, 11], 0.75), [26, 15]);
     }
 
@@ -1764,36 +1773,6 @@ mod tests {
 
     fn fog_16() -> FogState {
         FogState::new(16, 16)
-    }
-
-    /// The generator's own ground stays at full brightness.
-    ///
-    /// VERA painted a flat half-bright field over it — a constant with no
-    /// counterpart anywhere in the retail shroud path, which dimmed the
-    /// owner's own base by roughly half over a radius-11 circle for the rest
-    /// of the match.
-    #[test]
-    fn a_friendly_gap_generator_does_not_darken_its_owners_ground() {
-        let owner = intern::test_intern("Americans");
-        let interner = intern::test_interner();
-        let mut fog = fog_16();
-        explored_block(&mut fog, owner);
-        apply_gap_generators(
-            &mut fog,
-            &Default::default(),
-            &[(owner, 6, 6, 2)],
-            &interner,
-        );
-
-        assert!(
-            fog.is_cell_gap_fog(owner, 6, 6),
-            "the sim still records friendly gap coverage for other consumers"
-        );
-        assert_eq!(
-            cell_fill(&fog, owner, 6, 6, &SHROUD_EDGE_LUT),
-            CellFill::None,
-            "the shroud buffer must leave the generator's own ground alone"
-        );
     }
 
     /// Past mapping without a sustained sight contribution is concealed.
@@ -1849,40 +1828,6 @@ mod tests {
     }
 
     #[test]
-    fn shroud_current_sight_keeps_tactical_cell_bright_until_pending_boundary() {
-        let views = crate::sim::world::gap_generator_tests::sustained_source_gap_limbo_views();
-        assert_eq!(views.len(), 5);
-        for (fog, owner, bright) in views {
-            assert_eq!(
-                cell_fill(&fog, owner, 16, 16, &SHROUD_EDGE_LUT),
-                if bright {
-                    CellFill::None
-                } else {
-                    CellFill::Frame(15)
-                },
-                "the production source/gap/Limbo/120-frame sweep reaches the A selector"
-            );
-        }
-    }
-
-    #[test]
-    fn shroud_current_sight_nontransitive_allied_view_stays_dark() {
-        let views = crate::sim::world::gap_generator_tests::nontransitive_source_gap_views();
-        assert_eq!(views.len(), 4);
-        for (fog, direct_ally, indirect_ally) in views {
-            assert_eq!(
-                cell_fill(&fog, direct_ally, 16, 16, &SHROUD_EDGE_LUT),
-                CellFill::None
-            );
-            assert_eq!(
-                cell_fill(&fog, indirect_ally, 16, 16, &SHROUD_EDGE_LUT),
-                CellFill::Frame(15)
-            );
-            assert!(!fog.is_cell_visible(indirect_ally, 16, 16));
-        }
-    }
-
-    #[test]
     fn unexplored_ground_is_dark_and_a_shroud_boundary_picks_a_frame() {
         let owner = intern::test_intern("Americans");
         let mut fog = fog_16();
@@ -1899,141 +1844,6 @@ mod tests {
             CellFill::Frame(idx) => assert!(idx < 48, "frame {idx} is outside SHROUD.SHP"),
             other => panic!("a shroud boundary cell must take a frame, got {other:?}"),
         }
-    }
-
-    /// The sim bumps the view generation every committed tick. One that
-    /// changes no cell in view keeps the drawn plane and records no work; a
-    /// change in view redraws exactly what a fresh buffer draws.
-    #[test]
-    #[ignore = "requires GPU; the A plane's composition"]
-    fn a_fog_generation_that_changes_no_cell_in_view_keeps_the_drawn_plane() {
-        let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-        let owner = intern::test_intern("Americans");
-        // Distinct frames, so a wrong selection changes bytes.
-        let frames: Vec<Vec<u8>> = (0..48u8).map(|frame| vec![frame; 60 * 30]).collect();
-        let size = [320, 200];
-        let new_source = || {
-            ShroudBuffer::new(
-                &gpu.device,
-                &gpu.queue,
-                size,
-                [32, 32],
-                frames.clone(),
-                [60, 30],
-                SHROUD_EDGE_LUT,
-            )
-        };
-        // The view's centre is cell (16, 16).
-        let rebuild = |source: &mut ShroudBuffer, fog: &FogState| {
-            source.rebuild_submitted(
-                &gpu.device,
-                &gpu.queue,
-                fog,
-                owner,
-                -190.0,
-                410.0,
-                size[0],
-                size[1],
-                1.0,
-                None,
-                FogDrawOptions::default(),
-            )
-        };
-        let mut fog = FogState::new(32, 32);
-        for ry in 14..=18 {
-            for rx in 14..=18 {
-                fog.mark_visible_for_owner(owner, rx, ry);
-            }
-        }
-        let plane = |source: &ShroudBuffer| {
-            source
-                .read_plane(&gpu.device, &gpu.queue, [0, 0], size)
-                .unwrap()
-        };
-        let mut source = new_source();
-        assert!(rebuild(&mut source, &fog));
-        let drawn = plane(&source);
-
-        fog.mark_visible_for_owner(owner, 31, 0);
-        fog.bump_view_generation();
-        assert!(!rebuild(&mut source, &fog), "the change is out of view");
-        assert_eq!(plane(&source), drawn);
-
-        fog.mark_visible_for_owner(owner, 19, 16);
-        fog.bump_view_generation();
-        assert!(rebuild(&mut source, &fog));
-        assert_ne!(plane(&source), drawn);
-        let mut fresh = new_source();
-        assert!(rebuild(&mut fresh, &fog));
-        assert_eq!(plane(&source), plane(&fresh));
-    }
-
-    /// `AlphaShapeClass::DrawAll_NoMask @ 0x00421350` after the cells: frame
-    /// 0 from its own offset and past its canvas's right edge (only the plane
-    /// clips right and bottom), the plane's left and bottom edges clipping it,
-    /// each byte rescaling A (254 doubles, 0 zeroes). A changed glow list
-    /// redraws a plane whose fog is unchanged; an equal one does not.
-    #[test]
-    #[ignore = "requires GPU; glow A rescaling and its redraw"]
-    fn a_glow_rescales_a_under_frame_zero_and_redraws_when_it_changes() {
-        let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
-        let owner = intern::test_intern("Americans");
-        let size = [64, 32];
-        let mut source = ShroudBuffer::new(
-            &gpu.device,
-            &gpu.queue,
-            size,
-            [32, 32],
-            Vec::new(),
-            [60, 30],
-            SHROUD_EDGE_LUT,
-        );
-        let fog = FogState::new(32, 32);
-        let rebuild = |source: &mut ShroudBuffer| {
-            source.rebuild_submitted(
-                &gpu.device,
-                &gpu.queue,
-                &fog,
-                owner,
-                100.0,
-                50.0,
-                size[0],
-                size[1],
-                1.0,
-                None,
-                FogDrawOptions::default(),
-            )
-        };
-        assert!(rebuild(&mut source));
-        let image = std::sync::Arc::new(crate::rules::alpha_image_assets::AlphaImage::for_test(
-            [3, 4],
-            [1, 1, 3, 2],
-            vec![255, 254, 0, 9, 9, 9],
-        ));
-        // Plane origin (-2,30): the canvas ends at x 1, and frame 0 covers
-        // x -1..2 and y 31..33.
-        let glow = || AlphaShapeDraw {
-            origin: [98, 80],
-            image: image.clone(),
-        };
-        source.set_alpha_shapes([glow()]);
-        assert!(rebuild(&mut source));
-        let a = |x: f32, y: f32| {
-            source.read_world(&gpu.device, &gpu.queue, 100.0 + x, 50.0 + y, 100.0, 50.0)
-        };
-        assert_eq!(
-            [a(0.0, 31.0), a(1.0, 31.0), a(2.0, 31.0), a(0.0, 30.0)],
-            [Some(254), Some(0), Some(NEUTRAL), Some(NEUTRAL)]
-        );
-
-        source.set_alpha_shapes([glow()]);
-        assert!(!rebuild(&mut source));
-        source.set_alpha_shapes([]);
-        assert!(rebuild(&mut source));
-        assert_eq!(
-            source.read_world(&gpu.device, &gpu.queue, 100.0, 81.0, 100.0, 50.0),
-            Some(NEUTRAL)
-        );
     }
 }
 

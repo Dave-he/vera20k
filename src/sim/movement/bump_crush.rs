@@ -260,7 +260,7 @@ impl GroundGate<'_> {
 /// north-west quadrant (preference 0, `0x004811F5..0x00481212`), then draws
 /// its `RandomRanged(0, 3)` row rotation on the Scenario stream before
 /// scanning, even when every spot is taken; a NE, SW or SE request prefers
-/// its own spot and draws nothing.
+/// its own spot and draws nothing, and leaves the stream unwritten.
 ///
 /// `walk_head_occupation` compares all 176 original selection controls. Packed
 /// output XYZ remains with `walk_head::selected_head`; its caller samples ground
@@ -418,7 +418,7 @@ impl crate::sim::world::Simulation {
             resolved_terrain.as_ref().unwrap(),
         );
         let [x, y] = cell_kernel::native_cell_own_xy(cell, &cells);
-        let z = super::ground_pose::query_ground_height(&cells, request)?;
+        let z = super::ground_pose::query_ground_height(&cells, request);
         Ok(Some(super::walk_head::selected_head(
             DriveCoord { x, y, z },
             slot,

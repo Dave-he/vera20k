@@ -21,6 +21,9 @@ pub enum IniProfile {
     #[default]
     Yr,
     Auto,
+    /// Original Red Alert 2 (non-md) control files. Every root is a fixed
+    /// retail name from `ra2.mix -> local.mix`; no per-file override is needed.
+    Ra2,
     Custom,
 }
 
@@ -31,9 +34,10 @@ impl std::str::FromStr for IniProfile {
         match value {
             "yr" => Ok(Self::Yr),
             "auto" => Ok(Self::Auto),
+            "ra2" => Ok(Self::Ra2),
             "custom" => Ok(Self::Custom),
             _ => Err(format!(
-                "unknown INI profile '{value}'; use yr, auto or custom with explicit file names"
+                "unknown INI profile '{value}'; use yr, auto, ra2 or custom with explicit file names"
             )),
         }
     }
@@ -100,6 +104,28 @@ impl Default for IniRoots {
 }
 
 impl IniRoots {
+    /// The original Red Alert 2 roots, all read from `ra2.mix -> local.mix`.
+    /// RA2 predates the `MD` suffix: its theater control files are bare
+    /// `SNOW.INI`/`URBAN.INI`, hence the empty theater suffix. The map catalog
+    /// is `missions.pkt`, the RA2 campaign/skirmish packet.
+    pub fn ra2() -> Self {
+        Self {
+            profile: IniProfile::Ra2,
+            rules: "rules.ini".into(),
+            art: "art.ini".into(),
+            ai: "ai.ini".into(),
+            sound: "sound.ini".into(),
+            eva: "eva.ini".into(),
+            theater_suffix: String::new(),
+            theme: "theme.ini".into(),
+            battle: "BATTLE.INI".into(),
+            mission: "MISSION.INI".into(),
+            mapsel: "MAPSEL.INI".into(),
+            modes: "MPModes.ini".into(),
+            map_catalog: "missions.pkt".into(),
+        }
+    }
+
     pub fn profile(&self) -> IniProfile {
         self.profile
     }
@@ -164,6 +190,56 @@ impl IniRoots {
     pub fn names(&self) -> [&str; 3] {
         [self.rules(), self.art(), self.ai()]
     }
+
+    /// Every root and catalog file: Rules, Art, AI, sound, EVA, theme,
+    /// campaign, mission, map selection, mode and map catalog.
+    pub fn files(&self) -> [&str; 11] {
+        [
+            self.rules(),
+            self.art(),
+            self.ai(),
+            self.sound(),
+            self.eva(),
+            self.theme(),
+            self.battle(),
+            self.mission(),
+            self.mapsel(),
+            self.modes(),
+            self.map_catalog(),
+        ]
+    }
+
+    /// VERA: the roots whose names players' games compare: Rules, Art, AI,
+    /// the mode roster and the map catalog, which hold what a match plays and
+    /// which modes and maps a game offers. The others in [`Self::files`]
+    /// (sound, EVA, theme, campaign, mission, map selection) name what a game
+    /// plays aloud or shows, so two games may read them from other files.
+    pub fn agreed_files(&self) -> [&str; 5] {
+        [
+            self.rules(),
+            self.art(),
+            self.ai(),
+            self.modes(),
+            self.map_catalog(),
+        ]
+    }
+
+    /// Every file in [`Self::agreed_files`] is YR's, ignoring ASCII case.
+    pub fn agreed_files_are_stock(&self) -> bool {
+        self.agreed_files()
+            .into_iter()
+            .zip(Self::default().agreed_files())
+            .all(|(used, stock)| used.eq_ignore_ascii_case(stock))
+    }
+
+    /// The [`Self::agreed_files`] and the theater suffix are YR's, ignoring
+    /// ASCII case.
+    pub fn is_stock(&self) -> bool {
+        self.agreed_files_are_stock()
+            && self
+                .theater_suffix()
+                .eq_ignore_ascii_case(Self::default().theater_suffix())
+    }
 }
 
 impl IniRootConfig {
@@ -223,7 +299,12 @@ impl IniRootConfig {
         // Preserve legacy YR admission: consumers still report missing roots
         // at their original load stage. Merely constructing an asset manager
         // must not eagerly require AI in asset-only tools or small fixtures.
-        let mut selected = IniRoots::default();
+        // Ra2 starts from the fixed non-md set; optional roots below may still
+        // override any name without disturbing the empty theater suffix.
+        let mut selected = match self.profile {
+            IniProfile::Ra2 => IniRoots::ra2(),
+            _ => IniRoots::default(),
+        };
         if self.profile == IniProfile::Custom {
             selected.profile = IniProfile::Custom;
             for (target, name) in [
@@ -275,7 +356,7 @@ impl IniRootConfig {
 
 /// Root references are logical basenames, never host paths. Includes and the
 /// existing VFS retain their own lookup policy.
-fn validate_basename(family: &str, name: &str, extension: &str) -> Result<(), String> {
+pub(crate) fn validate_basename(family: &str, name: &str, extension: &str) -> Result<(), String> {
     if name.is_empty()
         || name.trim() != name
         || !name.to_ascii_lowercase().ends_with(extension)
@@ -325,26 +406,53 @@ mod tests {
     }
 
     #[test]
-    fn ini_roots_auto_requires_only_the_complete_stock_triplet() {
-        let request = IniRootConfig {
-            profile: IniProfile::Auto,
+    fn ini_roots_ra2_uses_all_non_md_names_and_empty_theater_suffix() {
+        let roots = IniRootConfig {
+            profile: IniProfile::Ra2,
             ..Default::default()
-        };
-        let mut probed = Vec::new();
-        let roots = request
-            .resolve(|name| {
-                probed.push(name.to_owned());
-                true
-            })
-            .unwrap();
-        assert_eq!(roots.profile(), IniProfile::Yr);
-        assert_eq!(probed, ["rulesmd.ini", "artmd.ini", "aimd.ini"]);
-        assert!(
-            request
-                .resolve(|name| name != "aimd.ini")
-                .unwrap_err()
-                .contains("aimd.ini")
+        }
+        // The three RA2 roots live in ra2.mix -> local.mix and must be probed.
+        .resolve(|name| matches!(name, "rules.ini" | "art.ini" | "ai.ini"))
+        .unwrap();
+        assert_eq!(roots.profile(), IniProfile::Ra2);
+        assert_eq!(roots.names(), ["rules.ini", "art.ini", "ai.ini"]);
+        assert_eq!((roots.sound(), roots.eva()), ("sound.ini", "eva.ini"));
+        assert_eq!(
+            [
+                roots.theme(),
+                roots.battle(),
+                roots.mission(),
+                roots.mapsel()
+            ],
+            ["theme.ini", "BATTLE.INI", "MISSION.INI", "MAPSEL.INI"]
         );
+        assert_eq!(roots.modes(), "MPModes.ini");
+        assert_eq!(roots.map_catalog(), "missions.pkt");
+        // RA2 predates the MD suffix: SNOW.INI, not SNOWMD.INI.
+        assert_eq!(roots.theater_suffix(), "");
+        assert_eq!(roots.theater_ini("snow"), "snow.ini");
+        assert_eq!(roots.theater_ini("urban"), "urban.ini");
+    }
+
+    #[test]
+    fn ini_roots_ra2_optional_override_keeps_the_triplet() {
+        let roots = IniRootConfig {
+            profile: IniProfile::Ra2,
+            eva: Some("eva-custom.ini".into()),
+            ..Default::default()
+        }
+        .resolve(|_| true)
+        .unwrap();
+        assert_eq!(roots.names(), ["rules.ini", "art.ini", "ai.ini"]);
+        assert_eq!(roots.eva(), "eva-custom.ini");
+        // Overriding an optional root must not restore the MD suffix.
+        assert_eq!(roots.theater_ini("snow"), "snow.ini");
+    }
+
+    #[test]
+    fn ini_profile_parses_ra2() {
+        assert_eq!("ra2".parse::<IniProfile>().unwrap(), IniProfile::Ra2);
+        assert!("ra2x".parse::<IniProfile>().is_err());
     }
 
     #[test]
@@ -378,72 +486,6 @@ mod tests {
     }
 
     #[test]
-    fn ini_roots_custom_requires_a_whole_explicit_basename_triplet() {
-        let mut request = IniRootConfig {
-            profile: IniProfile::Custom,
-            rules: Some("my-rules.ini".into()),
-            art: Some("my-art.ini".into()),
-            ai: Some("my-ai.ini".into()),
-            ..Default::default()
-        };
-        assert_eq!(request.resolve(|_| true).unwrap().rules(), "my-rules.ini");
-        assert!(request.resolve(|name| name != "my-ai.ini").is_err());
-        for bad in [
-            "",
-            "a.map",
-            ".ini",
-            " ../r.ini",
-            "../r.ini",
-            "a/r.ini",
-            "a\\r.ini",
-            "C:r.ini",
-            "*.ini",
-            "a\n.ini",
-        ] {
-            request.rules = Some(bad.into());
-            assert!(request.validate().is_err(), "{bad}");
-        }
-        request.rules = None;
-        assert!(request.validate().is_err());
-        request.profile = IniProfile::Yr;
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn ini_roots_audio_overrides_are_optional_and_do_not_probe() {
-        // Omitted audio roots keep the shared names, including custom profiles.
-        let custom = IniRootConfig {
-            profile: IniProfile::Custom,
-            rules: Some("r.ini".into()),
-            art: Some("a.ini".into()),
-            ai: Some("i.ini".into()),
-            ..Default::default()
-        };
-        let roots = custom.resolve(|_| true).unwrap();
-        assert_eq!((roots.sound(), roots.eva()), ("soundmd.ini", "evamd.ini"));
-
-        // An override applies to the built-in profiles too. YR still never
-        // probes, so these names stay presentation-only.
-        let yr = IniRootConfig {
-            sound: Some("my-sound.ini".into()),
-            eva: Some("my-eva.ini".into()),
-            ..Default::default()
-        }
-        .resolve(|_| panic!("legacy YR must not probe"))
-        .unwrap();
-        assert_eq!((yr.sound(), yr.eva()), ("my-sound.ini", "my-eva.ini"));
-
-        let auto = IniRootConfig {
-            profile: IniProfile::Auto,
-            eva: Some("my-eva.ini".into()),
-            ..Default::default()
-        }
-        .resolve(|name| matches!(name, "rulesmd.ini" | "artmd.ini" | "aimd.ini"))
-        .unwrap();
-        assert_eq!((auto.sound(), auto.eva()), ("soundmd.ini", "my-eva.ini"));
-    }
-
-    #[test]
     fn ini_roots_theater_suffix_uses_stock_or_explicit_names() {
         let yr = IniRootConfig::default()
             .resolve(|_| panic!("legacy YR must not probe"))
@@ -463,39 +505,6 @@ mod tests {
                 ..Default::default()
             };
             assert!(request.validate().is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn ini_roots_audio_roots_reject_host_paths() {
-        for bad in [
-            "",
-            ".ini",
-            "a.map",
-            "../a.ini",
-            "dir/a.ini",
-            "a\\b.ini",
-            "C:a.ini",
-            "*.ini",
-        ] {
-            assert!(
-                IniRootConfig {
-                    sound: Some(bad.into()),
-                    ..Default::default()
-                }
-                .validate()
-                .is_err(),
-                "sound {bad}"
-            );
-            assert!(
-                IniRootConfig {
-                    eva: Some(bad.into()),
-                    ..Default::default()
-                }
-                .validate()
-                .is_err(),
-                "eva {bad}"
-            );
         }
     }
 

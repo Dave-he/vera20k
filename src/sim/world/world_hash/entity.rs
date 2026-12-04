@@ -259,7 +259,7 @@ pub(super) fn hash_entity_owed(
         latches.hash(hasher);
     }
     entity.native_unique_id().hash(hasher);
-    if let Some(manager) = entity.slave_manager.as_ref() {
+    if let Some(manager) = entity.slave_manager() {
         b"slave-manager-v209".hash(hasher);
         manager.hash(hasher);
     }
@@ -685,6 +685,12 @@ pub(super) fn hash_entity_owed(
         0x284_u32.hash(hasher);
         entity.chrono_warp_delay().hash(hasher);
     }
+    // Tiberian Sun's limpets (`sim::limpet`), which Firestorm's sync CRC
+    // folds (`Object_CRC 0x00638F4E`); tagged like +0x1F8.
+    if entity.seldom.limpets.is_attached() {
+        b"ts-limpets-v1".hash(hasher);
+        entity.seldom.limpets.hash(hasher);
+    }
 
     if let Some(ref loco) = entity.locomotor {
         1u8.hash(hasher);
@@ -717,7 +723,7 @@ pub(super) fn hash_entity_owed(
     if entity.cloak_attached() {
         b"ares-attached-stealth-v1".hash(hasher);
     }
-    if let Some(cloak) = entity.cloak.as_ref() {
+    if let Some(cloak) = entity.cloak() {
         1u8.hash(hasher);
         cloak.state().hash(hasher);
         cloak.depth().hash(hasher);
@@ -842,11 +848,19 @@ pub(super) fn hash_entity_owed(
         if infantry.cell_entry_blocked() {
             0x36DC_u32.hash(hasher);
         }
+        // Firestorm 2.0 Infantry+0x370, the web timer's end frame: tagged
+        // once a Webby warhead has set it, so streams without webs stay
+        // unchanged.
+        let web_end = entity.web_end();
+        if web_end != 0 {
+            0x5745_4253_u32.hash(hasher);
+            web_end.hash(hasher);
+        }
     } else {
         0u8.hash(hasher);
     }
 
-    if let Some(ref miner) = entity.miner {
+    if let Some(miner) = entity.miner() {
         1u8.hash(hasher);
         // The FSM cursor retired from this block at the substate-
         // authority flip: it is MissionCom.handler_state, folded by
@@ -991,7 +1005,7 @@ pub(super) fn hash_entity_owed(
     if entity.seldom.type_facts.spawned_non_missile_aircraft() {
         b"spawned-non-missile-aircraft".hash(hasher);
     }
-    if let Some(ref manager) = entity.spawn_manager {
+    if let Some(manager) = entity.spawn_manager() {
         1u8.hash(hasher);
         manager.hash(hasher);
     }
@@ -1002,7 +1016,7 @@ pub(super) fn hash_entity_owed(
     // CaptureManager capacity and MCNode order gate future fire/mission
     // decisions. As with SpawnManager, absent managers add no bytes so
     // worlds without a mind-control controller keep legacy hashes.
-    if let Some(ref manager) = entity.capture_manager {
+    if let Some(manager) = entity.capture_manager() {
         3u8.hash(hasher);
         manager.hash(hasher);
     }
@@ -1010,6 +1024,16 @@ pub(super) fn hash_entity_owed(
         // The victim's MindControlledBy (+2C0) and ring (+2C8).
         0x2c0_u32.hash(hasher);
         entity.seldom.mind_control.hash(hasher);
+    }
+    // The head, Teleport departure phase and Ares building flag are already
+    // hashed. Preserve their established stream while the shared +270 agrees,
+    // and distinguish the last-writer value when two effects overlap.
+    let previous_warp_out = entity.temporal.chain_head().is_some()
+        || entity.ares_chronoshifting()
+        || entity.chrono_warp().is_some_and(|warp| warp.is_departing());
+    if entity.is_warped_out() != previous_warp_out {
+        0x270_u32.hash(hasher);
+        entity.is_warped_out().hash(hasher);
     }
     // TemporalImUsing (+274) and TemporalTargetingMe (+278). Objects
     // with neither fold nothing, so worlds without a Temporal firer
@@ -1019,7 +1043,7 @@ pub(super) fn hash_entity_owed(
         entity.temporal.hash(hasher);
     }
     // A carried bomb (+38); an unbombed object folds nothing.
-    if let Some(bomb) = &entity.bomb {
+    if let Some(bomb) = entity.bomb() {
         0x38_u32.hash(hasher);
         bomb.hash(hasher);
     }
@@ -1228,6 +1252,11 @@ fn hash_locomotor_payload(
             state.fall_counter().hash(hasher);
             state.target_speed().bits().hash(hasher);
             state.current_speed().bits().hash(hasher);
+            // Fly+53/+54 (Power_Off `0x004CFD20`), only while it spins: a
+            // game without a spin keeps its hash.
+            if let Some(rate) = state.spin() {
+                rate.hash(hasher);
+            }
         }
         LocomotorRuntimePayload::Jumpjet(state) => {
             10u8.hash(hasher);

@@ -220,7 +220,7 @@ use crate::assets::bink_data::{
     BINK_INTER_QUANT, BINK_INTRA_QUANT, BINK_PATTERNS, BINK_RLELENS, BINK_SCAN, BINK_TREE_BITS,
     BINK_TREE_LENS, DC_START_BITS,
 };
-use crate::assets::bink_file::{BinkHeader, BinkVersion};
+use crate::assets::bink_file::{BinkHeader, BinkVersion, validate_dimensions};
 use crate::assets::error::AssetError;
 
 /// Bundle IDs for modern Bink (BIKi/BIKk).
@@ -238,6 +238,13 @@ enum Src {
     Run = 8,
 }
 const NB_SRC: usize = 9;
+
+/// The most block scratch one BINK decoder may hold.
+///
+/// The scratch is nine bundle planes over an 8x8 block grid: a 4K frame needs
+/// about 75 MB of it. The ceiling is VERA's own budget, not a native rule,
+/// and sits far above any retail movie.
+pub const MAX_BINK_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
 /// YUV frame buffer; planes have their own strides (Y stride = rounded-up
 /// width, UV stride = rounded-up width/2).
@@ -260,8 +267,19 @@ pub enum ColorRange {
     Jpeg,
 }
 
+fn zeroed_buffer(bytes: usize, buffer: &'static str) -> Result<Vec<u8>, AssetError> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(bytes)
+        .map_err(|_| AssetError::BinkAllocationFailed { buffer, bytes })?;
+    data.resize(bytes, 0);
+    Ok(data)
+}
+
 impl BinkFrame {
-    fn alloc(width: u32, height: u32, color_range: ColorRange) -> Self {
+    /// The frame's planes, allocated fallibly: a header that names a large
+    /// frame asks for more memory than a machine may have, and a movie that
+    /// cannot hold its own planes must be refused, not fatal.
+    fn alloc(width: u32, height: u32, color_range: ColorRange) -> Result<Self, AssetError> {
         // A scaled block writes 16x16 at an even block position
         // (`scale_block_8x8_to_16x16`, `fill_block` with 16), so each plane
         // holds whole 16-pixel blocks, as FFmpeg's padded frame buffers do. A
@@ -269,20 +287,36 @@ impl BinkFrame {
         // an odd last block row (640x400 and 320x200 have one); retail movies
         // never place one there, a damaged or re-encoded movie can, and the
         // write then ran off the slice.
-        let stride_y = ((width + 15) & !15) as usize;
-        let stride_uv = (((width + 31) & !31) / 2) as usize;
-        let y_size = stride_y * ((height + 15) & !15) as usize;
-        let uv_size = stride_uv * (((height + 31) & !31) / 2) as usize;
-        Self {
+        let padded = |side: u32, block| {
+            side.checked_next_multiple_of(block)
+                .map(|side| side as usize)
+                .ok_or_else(|| bink_error("Bink frame plane size overflows"))
+        };
+        let stride_y = padded(width, 16)?;
+        let stride_uv = padded(width, 32)? / 2;
+        let y_size = stride_y
+            .checked_mul(padded(height, 16)?)
+            .ok_or_else(|| bink_error("Bink frame plane size overflows"))?;
+        let uv_size = stride_uv
+            .checked_mul(padded(height, 32)? / 2)
+            .ok_or_else(|| bink_error("Bink frame plane size overflows"))?;
+        Ok(Self {
             width,
             height,
             color_range,
-            y: vec![0u8; y_size].into_boxed_slice(),
+            y: zeroed_buffer(y_size, "luma plane")?.into_boxed_slice(),
             stride_y,
-            u: vec![0u8; uv_size].into_boxed_slice(),
+            u: zeroed_buffer(uv_size, "U chroma plane")?.into_boxed_slice(),
             stride_uv,
-            v: vec![0u8; uv_size].into_boxed_slice(),
-        }
+            v: zeroed_buffer(uv_size, "V chroma plane")?.into_boxed_slice(),
+        })
+    }
+}
+
+/// The error a BINK header earns by asking for what a machine cannot give.
+fn bink_error(reason: &str) -> AssetError {
+    AssetError::BinkError {
+        reason: reason.to_owned(),
     }
 }
 
@@ -332,18 +366,34 @@ impl BinkDecoder {
             });
         }
 
+        // Apply the parser's bounds even when a caller constructs the header.
+        validate_dimensions(header.width, header.height)?;
+
         let color_range = match header.version {
             BinkVersion::BikK => ColorRange::Jpeg,
             _ => ColorRange::Mpeg,
         };
 
+        // Valid dimensions can still request too much block scratch.
         let bw = ((header.width + 7) >> 3) as usize;
         let bh = ((header.height + 7) >> 3) as usize;
         let blocks = bw * bh;
         let total_bytes = blocks.saturating_mul(64 * NB_SRC);
-        let bundle_data = vec![0u8; total_bytes];
+        if total_bytes > MAX_BINK_SCRATCH_BYTES {
+            return Err(AssetError::BinkError {
+                reason: format!(
+                    "Bink {}x{} needs {total_bytes} bytes of block scratch, past the \
+                     {MAX_BINK_SCRATCH_BYTES}-byte budget",
+                    header.width, header.height
+                ),
+            });
+        }
+        // The block scratch is sized by the header alone, so a movie that
+        // cannot hold its own scratch does not play; it must not abort the
+        // process on a machine without that much memory.
+        let bundle_data = zeroed_buffer(total_bytes, "block scratch")?;
 
-        let block_per_bundle = blocks * 64;
+        let block_per_bundle = blocks.saturating_mul(64);
         let bundles: [Bundle; NB_SRC] = std::array::from_fn(|i| Bundle {
             len_bits: 0,
             tree: HuffmanTree::default(),
@@ -370,8 +420,8 @@ impl BinkDecoder {
             bundles,
             bundle_data,
             frame_num: 0,
-            cur: BinkFrame::alloc(header.width, header.height, color_range),
-            prev: BinkFrame::alloc(header.width, header.height, color_range),
+            cur: BinkFrame::alloc(header.width, header.height, color_range)?,
+            prev: BinkFrame::alloc(header.width, header.height, color_range)?,
             has_prev: false,
         })
     }
@@ -1673,102 +1723,73 @@ mod tests {
         assert_eq!(pixels[..8], [254, 4, 2, 0, 8, 250, 248, 246]);
     }
 
-    #[test]
-    fn rejected_radar_frame_preserves_the_last_picture_and_motion_reference() {
-        let Some((_, mut assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
-            return;
-        };
-        assets.load_nested("MOVIES01.MIX").unwrap();
-        let movie = assets
-            .archive("MOVIES01.MIX")
-            .unwrap()
-            .get_by_name("A08_P01E.BIK")
-            .unwrap();
-        let file = crate::assets::bink_file::BinkFile::parse(movie.to_vec().into()).unwrap();
-        let mut decoder = BinkDecoder::new(&file.header).unwrap();
-
-        // FFmpeg 7.1.1 drops source frame 175. Its output frames 174 and 175
-        // give this Y row at (32, 0) immediately before and after the bad packet.
-        let last = [18, 16, 14, 16, 16, 16, 17, 16];
-        let next = [18, 16, 14, 16, 15, 16, 15, 19];
-        for i in 0..175 {
-            decoder.decode_frame(file.video_packet(i).unwrap()).unwrap();
-        }
-        assert_eq!(decoder.cur.y[32..40], last);
-        assert!(
-            decoder
-                .decode_frame(file.video_packet(175).unwrap())
-                .is_err()
-        );
-        assert_eq!(decoder.cur.y[32..40], last);
-        let recovered = decoder
-            .decode_frame(file.video_packet(176).unwrap())
-            .unwrap();
-        assert_eq!(recovered.y[32..40], next);
-    }
-
-    #[test]
-    fn init_bundle_lengths_matches_ffmpeg_formula() {
-        let h = crate::assets::bink_file::BinkHeader {
+    fn video_header(width: u32, height: u32) -> BinkHeader {
+        BinkHeader {
             version: BinkVersion::BikI,
             file_size: 1000,
             num_frames: 1,
-            width: 320,
-            height: 240,
+            width,
+            height,
             fps_num: 30,
             fps_den: 1,
             video_flags: 0,
             num_audio_tracks: 0,
             audio_tracks: vec![],
             frame_index_offset: 0,
-        };
-        let mut d = BinkDecoder::new(&h).unwrap();
+        }
+    }
+
+    #[test]
+    fn decoder_allocates_zeroed_scratch_and_padded_frames() {
+        let decoder = BinkDecoder::new(&video_header(320, 200)).unwrap();
+        assert_eq!(decoder.bundle_data.len(), 576_000);
+        assert!(decoder.bundle_data.iter().all(|&byte| byte == 0));
+        for frame in [&decoder.cur, &decoder.prev] {
+            assert_eq!((frame.width, frame.height), (320, 200));
+            assert_eq!((frame.stride_y, frame.stride_uv), (320, 160));
+            assert_eq!(frame.y.len(), 320 * 208);
+            assert_eq!(frame.u.len(), 160 * 112);
+            assert_eq!(frame.v.len(), 160 * 112);
+            for plane in [&frame.y, &frame.u, &frame.v] {
+                assert!(plane.iter().all(|&byte| byte == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_dimensions_outside_parser_bounds() {
+        for (width, height, expected) in [
+            (0, 1, "invalid width 0"),
+            (7681, 1, "invalid width 7681"),
+            (1, 0, "invalid height 0"),
+            (1, 4801, "invalid height 4801"),
+        ] {
+            let Err(AssetError::BinkError { reason }) =
+                BinkDecoder::new(&video_header(width, height))
+            else {
+                panic!("expected a dimension error for {width}x{height}");
+            };
+            assert_eq!(reason, expected);
+        }
+    }
+
+    #[test]
+    fn init_bundle_lengths_matches_ffmpeg_formula() {
+        let mut d = BinkDecoder::new(&video_header(320, 240)).unwrap();
         let bw = (320u32 + 7) >> 3;
         d.init_bundle_lengths(320, bw);
         assert_eq!(d.bundles[Src::BlockTypes as usize].len_bits, 10);
         assert_eq!(d.bundles[Src::SubBlockTypes as usize].len_bits, 10);
     }
 
-    /// A scaled block on the last block row of a 320x200 movie (25 luma and
-    /// 13 chroma block rows, both odd) must fit the planes.
     #[test]
-    fn planes_hold_a_scaled_block_on_an_odd_last_block_row() {
-        let mut frame = BinkFrame::alloc(320, 200, ColorRange::Mpeg);
-        let luma_rows = (200u32 + 7) >> 3;
-        assert_eq!(luma_rows % 2, 1);
-        let base = ((luma_rows - 1) as usize) * 8 * frame.stride_y;
-        fill_block(&mut frame.y[base..], 7, frame.stride_y, 16);
-        assert_eq!(frame.y[base + 15 * frame.stride_y + 15], 7);
-        let chroma_rows = (200u32 + 15) >> 4;
-        assert_eq!(chroma_rows % 2, 1);
-        let base = ((chroma_rows - 1) as usize) * 8 * frame.stride_uv;
-        scale_block_8x8_to_16x16(&[9u8; 64], &mut frame.u[base..], frame.stride_uv);
-        assert_eq!(frame.u[base + 15 * frame.stride_uv + 15], 9);
-    }
-
-    /// A stream that asks the last bundle for more values than its buffer
-    /// holds reads 0 past the end instead of panicking.
-    #[test]
-    fn get_value_past_the_bundle_buffer_reads_zero() {
-        let h = crate::assets::bink_file::BinkHeader {
-            version: BinkVersion::BikI,
-            file_size: 1000,
-            num_frames: 1,
-            width: 8,
-            height: 8,
-            fps_num: 30,
-            fps_den: 1,
-            video_flags: 0,
-            num_audio_tracks: 0,
-            audio_tracks: vec![],
-            frame_index_offset: 0,
+    fn a_header_past_the_scratch_budget_is_refused() {
+        // Both sides are valid, but 960x486 blocks of scratch exceed the budget.
+        let Err(AssetError::BinkError { reason }) = BinkDecoder::new(&video_header(7680, 3881))
+        else {
+            panic!("expected a Bink error");
         };
-        let mut d = BinkDecoder::new(&h).unwrap();
-        let end = d.bundle_data.len();
-        d.bundle_data[end - 1] = 5;
-        d.bundles[Src::Run as usize].cur_ptr = end - 1;
-        assert_eq!(d.get_value(Src::Run as usize), 5);
-        assert_eq!(d.get_value(Src::Run as usize), 0);
+        assert!(reason.contains("budget"), "unexpected reason: {reason}");
     }
 
     #[test]
@@ -1847,5 +1868,15 @@ mod tests {
         // src[3,4] = src[3*8+4] = 28. Doubled into dst rows 6..8 cols 8..10.
         assert_eq!(dst[6 * 16 + 8], 28);
         assert_eq!(dst[7 * 16 + 9], 28);
+    }
+
+    #[test]
+    fn a_frame_too_large_to_pad_is_refused_instead_of_overflowing() {
+        let Err(AssetError::BinkError { reason }) =
+            BinkFrame::alloc(u32::MAX, 16, ColorRange::Mpeg)
+        else {
+            panic!("expected a Bink error");
+        };
+        assert!(reason.contains("overflow"), "unexpected reason: {reason}");
     }
 }

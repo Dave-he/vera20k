@@ -22,10 +22,16 @@ mod sequenced;
 mod startup;
 mod timing;
 pub use sequenced::{
-    CommandDeliveryTrace, DeliveryCounters, MatchConnectionChange, MatchPauseChange,
-    MatchSpeedChange, MultiplayerPauseStatus, NarrativeHold, SequencedError, SequencedTiming,
+    CommandDeliveryTrace, DeliveryCounters, MatchConnectionChange, MatchLagChange,
+    MatchPauseChange, MatchSpeedChange, MatchSpeedStatus, MultiplayerPauseStatus, NarrativeHold,
+    SequencedError, SequencedTiming,
 };
 pub use startup::{StartupAgreement, StartupError};
+/// The share of each second the relay lets a player's simulation take,
+/// which online render pacing leaves it.
+pub use vera20k_relay_protocol::SUSTAIN_PERCENT;
+/// Why the relay refused a game speed ([`MatchSpeedChange::Refused`]).
+pub use vera20k_relay_protocol::SpeedRefusal;
 /// The relay's turn length, which online playout follows.
 pub use vera20k_relay_protocol::turn_frames;
 /// The relay link measurements a match's network report reads.
@@ -357,6 +363,22 @@ impl LiveCommandSession {
         changes
     }
 
+    /// VERA: players the relay started or stopped naming as unable to keep
+    /// up since the last call, this game's own among them. Another player
+    /// whose connection this game already removed is left out, as from
+    /// [`Self::take_connection_changes`].
+    pub fn take_lag_changes(&mut self) -> Vec<MatchLagChange> {
+        let mut changes = self
+            .sequenced
+            .as_mut()
+            .map_or_else(Vec::new, |session| session.take_lag_changes());
+        let peers = self.exchange.peers();
+        changes.retain(|change| {
+            change.own || peers.iter().any(|peer| peer.house_id() == change.house)
+        });
+        changes
+    }
+
     /// VERA: true once, when this game reaches a pause that found it catching
     /// up. `reached` is whether the simulation has reached the pause.
     pub fn take_caught_up_in_pause(&mut self, reached: bool, current_frame: u32) -> bool {
@@ -409,13 +431,14 @@ impl LiveCommandSession {
         }
     }
 
-    /// The relay's current frame rate: the match's own, or slower while a
-    /// player's PC cannot keep up. The simulation keeps the match's own.
+    /// The relay's current frame rate: the game speed players set, or slower
+    /// while a player's PC cannot keep up. The simulation keeps the match's
+    /// own.
     pub fn relay_frames_per_second(&self) -> Option<u16> {
         self.sequenced.as_ref().map(|session| session.pace_fps)
     }
 
-    /// The relay currently seals slower than the match's own rate.
+    /// The relay currently seals slower than the game speed players set.
     pub fn relay_slowed(&self) -> bool {
         self.sequenced
             .as_ref()
@@ -464,6 +487,24 @@ impl LiveCommandSession {
         self.sequenced
             .as_mut()
             .is_some_and(|session| session.request_pause(paused))
+    }
+
+    /// VERA: the match's game speed as players set it on the relay's clock
+    /// (relay README "Speed"). A direct LAN match has none; there each
+    /// player's GAMESPEED event sets it.
+    pub fn match_speed(&self) -> Option<MatchSpeedStatus> {
+        self.sequenced
+            .as_ref()
+            .map(|session| session.speed_status())
+    }
+
+    /// VERA: asks the relay to run the match at `frames_per_second`. Network
+    /// service retries the request; the relay's speed entry, never this
+    /// call, changes the speed.
+    pub fn request_match_speed(&mut self, frames_per_second: u16) -> bool {
+        self.sequenced
+            .as_mut()
+            .is_some_and(|session| session.request_speed(frames_per_second))
     }
 
     /// Authored presentation is a deliberate local hold on every player.
@@ -626,14 +667,6 @@ impl LiveCommandSession {
         self.transport.send_terminal_global(payload, recipients)
     }
 
-    pub fn enqueue_reliable_globals(
-        &mut self,
-        payload: &[u8],
-        recipients: &[SocketAddrV4],
-    ) -> Option<u64> {
-        self.transport.enqueue_reliable_globals(payload, recipients)
-    }
-
     pub fn peers(&self) -> &[CommandPeerProgress] {
         self.exchange.peers()
     }
@@ -745,13 +778,6 @@ impl LiveCommandSession {
     /// Readers must project numeric counters, never Debug-format its errors.
     pub fn service_report(&self) -> Option<&UdpServiceReport> {
         self.last_service.as_ref()
-    }
-
-    /// The queue drained with no reliable global discard since this batch
-    /// entered it. The I/O worker observes both under the transport lock.
-    pub fn global_sends_delivered(&self, discarded_at_enqueue: u64) -> bool {
-        let observed = self.transport.global_observation();
-        observed.queued_sends == 0 && observed.discarded_global_sends == discarded_at_enqueue
     }
 
     pub fn awaiting_initial_barrier(&self) -> bool {

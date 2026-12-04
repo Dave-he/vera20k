@@ -207,6 +207,20 @@ fn pause_control(
     events(server, client, &bytes, now_ms).remove(0)
 }
 
+fn speed_control(
+    server: &mut RelayServer,
+    client: &mut ClientSession,
+    id: u64,
+    frames_per_second: u16,
+    now_ms: u64,
+) -> OrderEvent {
+    let mut bytes = Vec::new();
+    client
+        .control_ordering_speed(id, frames_per_second, &mut bytes)
+        .unwrap();
+    events(server, client, &bytes, now_ms).remove(0)
+}
+
 fn pace_report(
     server: &mut RelayServer,
     client: &mut ClientSession,
@@ -239,14 +253,23 @@ fn paced_room_with(
     key: &SecretKey,
     pacing: CertificatePacing,
 ) -> (RelayServer, ClientSession, ClientSession) {
+    paced_room_for(
+        key,
+        OrderingCertificate {
+            pacing,
+            ..OrderingCertificate::parse(&certificate(key, 3, 1400)).unwrap()
+        },
+    )
+}
+
+/// Sources 0 and 1 connected and configured for ordering under `certificate`.
+fn paced_room_for(
+    key: &SecretKey,
+    certificate: OrderingCertificate,
+) -> (RelayServer, ClientSession, ClientSession) {
     let mut server = RelayServer::new(key.clone(), 2);
     let (mut first, mut second) = (client(key, 0), client(key, 1));
-    let cert = OrderingCertificate {
-        pacing,
-        ..OrderingCertificate::parse(&certificate(key, 3, 1400)).unwrap()
-    }
-    .sign(key)
-    .unwrap();
+    let cert = certificate.sign(key).unwrap();
     for peer in [&mut first, &mut second] {
         connect(&mut server, peer, 0);
         configure(&mut server, peer, &cert, 0);
@@ -302,6 +325,47 @@ fn a_vo2c_room_slows_only_for_a_simulation_that_cannot_hold_the_rate() {
         45,
         "the host switched pacing off"
     );
+}
+
+#[test]
+fn pace_history_a_transient_dip_does_not_block_recovery() {
+    use OrderPace::*;
+    let (mut server, mut first, mut second) =
+        paced_room_with(&SecretKey::new([73; 32]), CertificatePacing::On);
+    tick_report(&mut server, &mut second, Behind, 25, Some(30_000), 1000);
+    server.advance_clock(1000, unix(1000));
+    assert_eq!(ordering(&server).pace.rate, 20);
+    tick_report(&mut server, &mut first, Behind, 15, Some(8_000), 30_000);
+    tick_report(&mut server, &mut first, KeepingUp, 20, Some(8_000), 31_100);
+    server.advance_clock(31_100, unix(31_100));
+    assert_eq!(
+        ordering(&server).pace.rate,
+        30,
+        "one dip cannot hold the slower clock"
+    );
+}
+
+#[test]
+fn pace_history_needs_fresh_running_samples_and_releases_at_ten_percent() {
+    use OrderPace::*;
+    let (mut server, _, mut client) =
+        paced_room_with(&SecretKey::new([73; 32]), CertificatePacing::On);
+    for (at, fps) in [(1000, 35), (5000, 35), (6000, 0), (8000, 35)] {
+        tick_report(&mut server, &mut client, Behind, fps, Some(8_000), at);
+        server.advance_clock(at, unix(at));
+        assert_eq!(ordering(&server).pace.rate, 45, "no sustained run at {at}");
+    }
+    tick_report(&mut server, &mut client, Behind, 35, Some(8_000), 10_000);
+    server.advance_clock(10_000, unix(10_000));
+    assert_eq!(ordering(&server).pace.rate, 30);
+    // Keep a fresh report on the clock before its first raise is due.
+    tick_report(&mut server, &mut client, KeepingUp, 30, Some(7_201), 39_000);
+    tick_report(&mut server, &mut client, KeepingUp, 30, Some(7_201), 41_000);
+    server.advance_clock(41_000, unix(41_000));
+    assert_eq!(ordering(&server).pace.rate, 30);
+    tick_report(&mut server, &mut client, KeepingUp, 30, Some(7_200), 42_000);
+    server.advance_clock(42_000, unix(42_000));
+    assert_eq!(ordering(&server).pace.rate, 45);
 }
 
 /// The extra preset keeps the same fifteen-turn cadence and may slow
@@ -837,7 +901,7 @@ fn a_vo2c_certificate_signs_its_pacing_flag_under_its_own_domain() {
     );
     // A VO1C body relabelled VO2C does not verify, and unknown flags fail.
     let mut relabelled = on.clone();
-    relabelled[34] = 4;
+    relabelled[34] = 8;
     assert!(matches!(
         OrderingCertificate::parse(&relabelled),
         Err(RelayError::Malformed)
@@ -948,6 +1012,93 @@ fn a_pause_holds_the_wait_before_speeding_up() {
     assert_eq!(ordering(&server).pace.rate, 30);
     server.advance_clock(150_000, unix(150_000));
     assert_eq!(ordering(&server).pace.rate, 45);
+}
+
+/// VERA (README "Speed"): a player's game speed waits until every player's
+/// game reads it, then appends one entry naming them and runs the clock at
+/// it; their next change waits out the cooldown. Each refusal says why, and
+/// so does every retry of it.
+#[test]
+fn a_game_speed_waits_for_every_player_and_its_cooldown() {
+    let key = SecretKey::new([73; 32]);
+    let (mut server, mut first, mut second) = paced_room(&key);
+    assert!(matches!(
+        speed_control(&mut server, &mut first, 0, 0, 500),
+        OrderEvent::SpeedStatus {
+            supported_sources: 1,
+            request_id: 0,
+            refused: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        speed_control(&mut server, &mut first, 1, 30, 500),
+        OrderEvent::SpeedStatus {
+            refused: Some(SpeedRefusal::Unavailable),
+            ..
+        }
+    ));
+    assert_eq!(
+        ordering(&server).pace.ceiling,
+        45,
+        "the second game reads none"
+    );
+    speed_control(&mut server, &mut second, 0, 0, 500);
+    assert!(matches!(
+        speed_control(&mut server, &mut first, 2, 30, 600),
+        OrderEvent::SpeedStatus {
+            supported_sources: 3,
+            request_id: 2,
+            refused: None,
+            ..
+        }
+    ));
+    let pace = &ordering(&server).pace;
+    assert_eq!((pace.ceiling, pace.rate), (30, 30));
+    let changed = 600 + SPEED_COOLDOWN_MS;
+    for now_ms in [changed - 1, changed] {
+        assert!(matches!(
+            speed_control(&mut server, &mut first, 3, 45, now_ms),
+            OrderEvent::SpeedStatus {
+                request_id: 3,
+                refused: Some(SpeedRefusal::Cooldown),
+                ..
+            }
+        ));
+    }
+    assert_eq!(ordering(&server).pace.ceiling, 30);
+    speed_control(&mut server, &mut first, 4, 45, changed);
+    assert_eq!(ordering(&server).pace.ceiling, 45);
+    let speeds: Vec<_> = server
+        .rooms
+        .get_mut(&[5; 16])
+        .and_then(|room| room.ordering.as_mut())
+        .unwrap()
+        .full_history()
+        .into_iter()
+        .filter(|record| record[0] == SPEED_EVENT)
+        .map(|record| (u16::from_le_bytes([record[13], record[14]]), record[15]))
+        .collect();
+    assert_eq!(speeds, [(30, 0), (45, 0)]);
+}
+
+/// VERA (README "Speed"): once a player sets a game speed, pacing raises
+/// the clock back to it and no faster.
+#[test]
+fn pacing_raises_the_clock_no_faster_than_the_game_speed_set() {
+    use OrderPace::*;
+    let key = SecretKey::new([73; 32]);
+    let (mut server, mut first, mut second) = paced_room(&key);
+    for peer in [&mut first, &mut second] {
+        speed_control(&mut server, peer, 0, 0, 500);
+    }
+    speed_control(&mut server, &mut first, 1, 30, 500);
+    for peer in [&mut first, &mut second] {
+        pace_report(&mut server, peer, KeepingUp, 30, 1000);
+    }
+    server.advance_clock(1000, unix(1000));
+    server.advance_clock(40_000, unix(40_000));
+    assert_eq!(ordering(&server).pace.rate, 30);
 }
 
 #[test]
@@ -2331,6 +2482,7 @@ fn accepted_future_batches_deduplicate_and_renewal_recovers_a_lost_ack_from_own_
             [89; 32],
         )
         .unwrap();
+    assert!(candidate.ordering.is_none());
     connect(&mut server, &mut candidate, 300);
     candidate.adopt_ordering_from(&mut first).unwrap();
     assert!(first.ordering.is_none());
@@ -3102,22 +3254,31 @@ fn a_player_silent_for_ten_minutes_departs_through_the_stream() {
     );
 }
 
-/// The silent sources in the STATUS answering `player`'s ordering probe.
-pub(super) fn told_silent(
+/// The STATUS answering `player`'s ordering probe.
+pub(super) fn probe_status(
     server: &mut RelayServer,
     player: &mut ClientSession,
     now_ms: u64,
-) -> u32 {
+) -> OrderStatus {
     let mut bytes = Vec::new();
     let probe = raw_uplink(crate::link::FLAG_PROBE, 1, &[]);
     player.encode(CONTROL, &probe, &mut bytes).unwrap();
     events(server, player, &bytes, now_ms)
         .into_iter()
         .find_map(|event| match event {
-            OrderEvent::Status(status) => Some(status.silent_sources),
+            OrderEvent::Status(status) => Some(status),
             _ => None,
         })
         .expect("a STATUS")
+}
+
+/// The silent sources in the STATUS answering `player`'s ordering probe.
+pub(super) fn told_silent(
+    server: &mut RelayServer,
+    player: &mut ClientSession,
+    now_ms: u64,
+) -> u32 {
+    probe_status(server, player, now_ms).silent_sources
 }
 
 #[test]
@@ -3138,6 +3299,47 @@ fn a_player_silent_for_ten_seconds_is_named_to_the_others_until_heard_again() {
     // Any packet ends it: here the silent player's own probe.
     assert_eq!(told_silent(&mut server, &mut second, silent_at + 1), 0);
     assert_eq!(told_silent(&mut server, &mut first, silent_at + 2), 0);
+}
+
+/// VERA: a player whose game lags for `BEHIND_NOTICE_MS` and then reports
+/// it runs fewer frames than are sealed is named to every player, itself
+/// too, and named silent only while silent, until it has kept up for
+/// `BEHIND_CLEAR_MS`: neither a gap in its reports nor a report right after
+/// one ends it.
+#[test]
+fn a_player_lagging_ten_seconds_and_still_behind_is_named_until_it_keeps_up() {
+    use OrderPace::*;
+    let key = SecretKey::new([73; 32]);
+    let (mut server, mut first, mut second) = paced_room(&key);
+    let named = |server: &mut RelayServer, player: &mut ClientSession, at| {
+        let status = probe_status(server, player, at);
+        (status.silent_sources, status.behind_sources)
+    };
+    for at in (1000..=9000).step_by(1000) {
+        tick_report(&mut server, &mut second, CatchingUp, 35, Some(5_000), at);
+    }
+    // Behind 9 seconds into the lag, then catching up 10 seconds in.
+    tick_report(&mut server, &mut second, Behind, 20, Some(40_000), 10_000);
+    assert_eq!(named(&mut server, &mut first, 10_000), (0, 0));
+    tick_report(
+        &mut server,
+        &mut second,
+        CatchingUp,
+        35,
+        Some(5_000),
+        11_000,
+    );
+    assert_eq!(named(&mut server, &mut first, 11_000), (0, 0));
+    tick_report(&mut server, &mut second, Behind, 20, Some(40_000), 12_000);
+    assert_eq!(named(&mut server, &mut first, 12_000), (0, 0b10));
+    assert_eq!(named(&mut server, &mut second, 12_000), (0, 0b10));
+    assert_eq!(named(&mut server, &mut first, 22_000), (0b10, 0));
+    for at in (23_000..=27_000).step_by(1000) {
+        tick_report(&mut server, &mut second, KeepingUp, 30, Some(5_000), at);
+        assert_eq!(named(&mut server, &mut first, at), (0, 0b10));
+    }
+    tick_report(&mut server, &mut second, KeepingUp, 30, Some(5_000), 28_000);
+    assert_eq!(named(&mut server, &mut first, 28_000), (0, 0));
 }
 
 #[test]
@@ -3509,6 +3711,39 @@ fn startup_sets_aside_only_leftovers_of_ended_matches() {
 }
 
 #[test]
+fn a_failed_removal_waits_for_the_timed_retry_and_a_later_room_does_not_retry_it() {
+    let directory = TestDirectory::new();
+    let mut journals =
+        crate::journal::JournalDirectory::open(&directory.0, std::time::SystemTime::now()).unwrap();
+    let first = [5; 16];
+    let journal = journals.create(first, 45, 2).unwrap();
+    let room = directory.0.join("05".repeat(16));
+    // A stray file keeps the directory, so its removal fails.
+    std::fs::write(room.join("stray"), b"").unwrap();
+    journals.cleanup(journal, false);
+    assert!(room.is_dir());
+    let held = journals.reserved(&first).unwrap();
+    assert_eq!(journals.total(), held);
+    // The stray file is gone, so the removal would succeed now.
+    std::fs::remove_file(room.join("stray")).unwrap();
+
+    let second = [6; 16];
+    let journal = journals.create(second, 45, 2).unwrap();
+    journals.cleanup(journal, false);
+    assert!(!directory.0.join("06".repeat(16)).exists());
+    // The other room's removal did not run: it waits for the timed retry.
+    assert!(room.is_dir());
+    assert_eq!(journals.reserved(&first), Some(held));
+    assert_eq!(journals.total(), held);
+    assert_eq!(journals.growth(), 0);
+
+    journals.retry(0);
+    assert!(!room.exists());
+    assert_eq!(journals.reserved(&first), None);
+    assert_eq!(journals.total(), 0);
+}
+
+#[test]
 fn failed_archive_creation_and_removal_release_their_slot() {
     let directory = TestDirectory::new();
     let key = SecretKey::new([73; 32]);
@@ -3543,3 +3778,5 @@ fn failed_archive_creation_and_removal_release_their_slot() {
     server.advance_clock(1000, unix(1000));
     assert!(!room.exists());
 }
+
+mod pace_replay;

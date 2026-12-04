@@ -25,21 +25,33 @@ const ROSTER_WRAP: usize = 80;
 const WRAP_DOMAIN: &[u8] = b"VERA20k relay federation wrap v1\0";
 const ADJUDICATED_DOMAIN: &[u8] = b"VERA20k relay adjudicated federation roster v1\0";
 const ROSTER_DOMAIN: &[u8] = b"VERA20k relay federation roster v1\0";
-// The link version is the magic's digit, `VF<version>L`. Bump it whenever the
-// layout or meaning of an existing link kind changes: the FRAME header and its
-// entries, a coordinator control batch, DATA, PACE, CHECKSUM or SILENCE. A
-// relay refuses a packet it cannot read: one refused FRAME stalls the merged
-// stream, and refused reports leave desyncs and slow players unnoticed. Only a
-// new kind whose loss changes no result needs no bump; SILENCE_KIND was one,
-// as an older relay only leaves that silence untold. The 32-byte link header
-// and LINK_DOMAIN stay the same in every version, so a relay authenticates
-// another version's packet and refuses the startup.
+// The magic's digit, `VF<digit>L`, carries the link version and the marking
+// together: this version is VF1L unmarked and VF2L marked. Bump the version
+// whenever the layout or meaning of an existing link kind changes: the FRAME
+// header and its entries, a coordinator control batch, DATA, PACE, CHECKSUM or
+// SILENCE. A bump moves both magics to digits no build has used (VF3L and VF4L
+// next; docs/en/lobby-protocol.md names the marked one), so no two versions share
+// a digit. A relay refuses a packet it cannot read: one refused FRAME stalls
+// the merged stream, and refused reports leave desyncs and slow players
+// unnoticed. Only a new kind whose loss changes no result needs no bump;
+// SILENCE_KIND was one, as an older relay only leaves that silence untold. The
+// 32-byte link header and LINK_DOMAIN stay the same in every version, so a
+// relay authenticates another version's packet and refuses the startup.
 const LINK_DOMAIN: &[u8] = b"VERA20k relay federation link v1\0";
 const LINK_MAGIC: &[u8; 4] = b"VF1L";
+const MARKED_LINK_MAGIC: &[u8; 4] = b"VF2L";
+// They differ only in the digit: is_link_packet knows both by the rest.
+const _: () = assert!(
+    LINK_MAGIC[0] == MARKED_LINK_MAGIC[0]
+        && LINK_MAGIC[1] == MARKED_LINK_MAGIC[1]
+        && LINK_MAGIC[2] != MARKED_LINK_MAGIC[2]
+        && LINK_MAGIC[3] == MARKED_LINK_MAGIC[3]
+);
 const LINK_HEADER: usize = 32;
 const FRAME_KIND: u8 = 0;
 const CANCEL_START: u8 = 1;
-// VF2L FRAME flags. A pre-start or roomless link cannot renew a running match.
+// Marked-link FRAME flags. A pre-start or roomless link cannot renew a running
+// match.
 const MATCH_FAILED: u8 = 2;
 const MATCH_STARTED: u8 = 4;
 // Link packets go out at least every 50 ms; a coordinator this quiet is gone.
@@ -62,6 +74,11 @@ pub(super) const FORWARD_CHECKSUMS: usize = 64;
 const SILENCE_KIND: u8 = 4;
 const SILENCE_FORWARD_MS: u64 = 500;
 const SILENCE_ENTRY: usize = 5;
+// VERA: with each silence report, every relay tells every other which of its
+// active players it names as unable to keep up (README "Behind"): LE sources
+// u32. A relay that never sends this kind, an older one, leaves its players'
+// lag untold.
+const BEHIND_KIND: u8 = 5;
 const FRAME_HEADER: usize = 86;
 const ENTRY_HEADER: usize = 15;
 // A seal sends at once; this only paces startup, acks and clock samples.
@@ -90,7 +107,7 @@ pub(crate) fn is_link_packet(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[..2] == LINK_MAGIC[..2] && bytes[3] == LINK_MAGIC[3]
 }
 
-/// Layout shared with the lobby (docs/lobby-protocol.md): `VO1F`, room UUID16, relay
+/// Layout shared with the lobby (docs/en/lobby-protocol.md): `VO1F`, room UUID16, relay
 /// count, then per relay IPv4, LE port and LE source mask. Per relay follow a
 /// 16-byte nonce, the 32-byte link key XORed with HMAC(relay key, wrap domain,
 /// room, nonce) and HMAC(relay key, roster domain, table, index, nonce,
@@ -199,6 +216,8 @@ pub(super) struct LinkView {
     pub checksums: Vec<(u8, u32, u32)>,
     // When this relay last heard its players, encoded.
     pub silence: Vec<u8>,
+    // Its players named as unable to keep up, sent with `silence`.
+    pub behind: u32,
 }
 
 struct Link {
@@ -218,12 +237,15 @@ struct Link {
     lost: bool,
     // It reports when it last heard its players.
     reports_silence: bool,
+    // Its players it last named as unable to keep up.
+    behind: u32,
     sealed: u32,
     ready: u32,
     agreement: [u8; 32],
     cancelled: bool,
     start_at: u64,
-    // Local receipt time of VF2L proof the sender still has this started match.
+    // Local receipt time of marked-link proof the sender still has this started
+    // match.
     heard_started: Option<u64>,
     // Their latest send time and when it arrived, echoed for clock samples.
     echo: Option<(u64, u64)>,
@@ -244,7 +266,8 @@ pub(crate) struct Federation {
     room: [u8; 16],
     own: u8,
     local: u32,
-    // VF2L is selected by the authenticated wrap tag, opaque to released games.
+    // The marked link is selected by the authenticated wrap tag, opaque to
+    // released games.
     adjudicated: bool,
     peer_failed: bool,
     link: SecretKey,
@@ -315,6 +338,7 @@ impl Federation {
                 flights: VecDeque::new(),
                 lost: false,
                 reports_silence: false,
+                behind: 0,
                 sealed: 0,
                 ready: 0,
                 agreement: [0; 32],
@@ -351,7 +375,7 @@ impl Federation {
 
     fn link_magic(&self) -> &'static [u8; 4] {
         if self.adjudicated {
-            b"VF2L"
+            MARKED_LINK_MAGIC
         } else {
             LINK_MAGIC
         }
@@ -374,6 +398,12 @@ impl Federation {
             .iter()
             .filter(|link| link.reports_silence)
             .fold(0, |mask, link| mask | link.sources)
+    }
+
+    /// VERA: the other relays' players they last named as unable to keep up
+    /// (README "Behind").
+    pub(super) fn reported_behind(&self) -> u32 {
+        self.links.iter().fold(0, |mask, link| mask | link.behind)
     }
 
     /// The first roster relay starts the match and decides its rate.
@@ -789,10 +819,16 @@ impl Federation {
             let mut payload = vec![(view.silence.len() / SILENCE_ENTRY) as u8];
             payload.extend_from_slice(&view.silence);
             for position in 0..self.links.len() {
-                if !self.links[position].lost
-                    && let Ok(datagram) = self.packet(position, SILENCE_KIND, &payload)
-                {
-                    output.push(datagram);
+                if self.links[position].lost {
+                    continue;
+                }
+                for (kind, payload) in [
+                    (SILENCE_KIND, &payload[..]),
+                    (BEHIND_KIND, &view.behind.to_le_bytes()[..]),
+                ] {
+                    if let Ok(datagram) = self.packet(position, kind, payload) {
+                        output.push(datagram);
+                    }
                 }
             }
             self.silence_sent_ms = Some(now_ms);
@@ -833,6 +869,18 @@ impl Federation {
         Ok(())
     }
 
+    /// Another relay's players it names as unable to keep up, of those it
+    /// homes.
+    fn receive_behind(&mut self, position: usize, payload: &[u8]) -> Result<(), RelayError> {
+        let link = self.links.get_mut(position).ok_or(RelayError::Malformed)?;
+        let behind = read_u32(payload, 0)?;
+        if payload.len() != std::mem::size_of::<u32>() || behind & !link.sources != 0 {
+            return Err(RelayError::Malformed);
+        }
+        link.behind = behind;
+        Ok(())
+    }
+
     /// The coordinator compares a follower's forwarded checksum reports
     /// with its own.
     fn receive_checksums(
@@ -840,6 +888,7 @@ impl Federation {
         position: usize,
         payload: &[u8],
         ordering: &mut OrderingRoom,
+        now_ms: u64,
     ) -> Result<(), RelayError> {
         let count = usize::from(*payload.first().ok_or(RelayError::Malformed)?);
         if self.own != 0 || payload.len() != 1 + count * CHECKSUM_FORWARD_ENTRY {
@@ -853,7 +902,13 @@ impl Federation {
             return Err(RelayError::Malformed);
         }
         for entry in payload[1..].chunks_exact(CHECKSUM_FORWARD_ENTRY) {
-            ordering.record_checksum(entry[0], read_u32(entry, 1)?, read_u32(entry, 5)?, true);
+            ordering.record_checksum(
+                entry[0],
+                read_u32(entry, 1)?,
+                read_u32(entry, 5)?,
+                true,
+                now_ms,
+            );
         }
         Ok(())
     }
@@ -862,6 +917,7 @@ impl Federation {
     fn receive_paces(
         &self,
         position: usize,
+        sequence: u64,
         payload: &[u8],
         ordering: &mut OrderingRoom,
         now_ms: u64,
@@ -877,13 +933,30 @@ impl Federation {
             if source >= MAX_PEERS || sources & (1 << source) == 0 {
                 return Err(RelayError::Malformed);
             }
-            let tick = read_u32(entry, 4)?;
-            ordering.sources[usize::from(source)].pace = Some(PaceReport {
+            let sample = crate::link::PaceSegment {
                 pace,
                 frames_per_second: u16::from_le_bytes([entry[2], entry[3]]),
-                tick_micros: (tick != 0).then_some(tick),
-                at_ms: now_ms.saturating_sub(u64::from(read_u32(entry, 8)?)),
-            });
+                tick_micros: read_u32(entry, 4)?,
+            };
+            let age = read_u32(entry, 8)?;
+            let state = &mut ordering.sources[usize::from(source)];
+            let (last_packet, last_age) = state.forwarded_pace;
+            if sequence <= last_packet {
+                continue;
+            }
+            state.forwarded_pace = (sequence, age);
+            // Copies age by at least one forwarding interval at the sender.
+            // Arrival jitter must not turn them into fresh Behind samples.
+            if u64::from(age.saturating_sub(last_age)) >= PACE_FORWARD_MS
+                && state.pace.is_some_and(|p| {
+                    p.pace == sample.pace
+                        && p.frames_per_second == sample.frames_per_second
+                        && p.tick_micros.unwrap_or(0) == sample.tick_micros
+                })
+            {
+                continue;
+            }
+            ordering.report_pace(source, sample, now_ms.saturating_sub(u64::from(age)));
         }
         Ok(())
     }
@@ -935,7 +1008,8 @@ impl Federation {
                     match batch_id {
                         RATE_BATCH => length != RATE_TAIL,
                         DESYNC_BATCH => length != DESYNC_TAIL,
-                        // A new control batch bumps the link version (LINK_MAGIC).
+                        // A new control batch bumps the link version
+                        // (LINK_MAGIC and MARKED_LINK_MAGIC).
                         _ => true,
                     }
                 } else if source >= MAX_PEERS || sources & (1 << source) == 0 {
@@ -1079,7 +1153,7 @@ impl RelayServer {
                 {
                     return Err(RelayError::Malformed);
                 }
-                let receives = |peer: &Peer| data_recipient(peer, source, target, now);
+                let receives = |peer: &Peer| data_recipient(peer, source, target, now_ms);
                 let cost = (room.peers.iter().filter(|peer| receives(peer)).count()
                     * (envelope::OVERHEAD + 1 + data.len())) as u64;
                 if !room.outgoing.permits(now, cost, ROOM_BYTES_PER_SECOND)
@@ -1103,13 +1177,19 @@ impl RelayServer {
             }
             PACE_KIND => {
                 if let Some(ordering) = room.ordering.as_mut() {
-                    federation.receive_paces(position, payload, ordering, now_ms)?;
+                    federation.receive_paces(
+                        position,
+                        read_u64(bytes, 21)?,
+                        payload,
+                        ordering,
+                        now_ms,
+                    )?;
                 }
                 Ok(Vec::new())
             }
             CHECKSUM_KIND => {
                 if let Some(ordering) = room.ordering.as_mut() {
-                    federation.receive_checksums(position, payload, ordering)?;
+                    federation.receive_checksums(position, payload, ordering, now_ms)?;
                 }
                 Ok(Vec::new())
             }
@@ -1119,13 +1199,17 @@ impl RelayServer {
                 }
                 Ok(Vec::new())
             }
+            BEHIND_KIND => {
+                federation.receive_behind(position, payload)?;
+                Ok(Vec::new())
+            }
             _ => Err(RelayError::Malformed),
         }
     }
 
     /// Start agreement and contribution exchange for every federated room.
     pub fn drain_federation(&mut self, now_ms: u64, now: u64) -> Vec<ForwardDatagram> {
-        self.prune(now);
+        self.prune(now, now_ms);
         let mut output = Vec::new();
         for (id, room) in &mut self.rooms {
             let Some(federation) = room.federation.as_mut() else {
@@ -1155,6 +1239,7 @@ impl RelayServer {
                     } else {
                         Vec::new()
                     },
+                    behind: ordering.local_behind(),
                 },
                 None => LinkView {
                     adjudicated_flags: 0,
@@ -1166,6 +1251,7 @@ impl RelayServer {
                     paces: Vec::new(),
                     checksums: Vec::new(),
                     silence: Vec::new(),
+                    behind: 0,
                 },
             };
             let datagrams = federation.frames(&view, now_ms);
@@ -1188,8 +1274,8 @@ impl RelayServer {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        TestDirectory, certificate, client, connect, endpoint, events, pull, renew, told_silent,
-        unix,
+        TestDirectory, certificate, client, connect, endpoint, events, probe_status, pull, renew,
+        told_silent, unix,
     };
     use super::*;
 
@@ -1469,11 +1555,17 @@ mod tests {
                 .unwrap();
         }
 
-        fn pace(&mut self, relay: usize, pace: OrderPace, frames_per_second: u16) {
+        fn pace(
+            &mut self,
+            relay: usize,
+            pace: OrderPace,
+            frames_per_second: u16,
+            tick_micros: Option<u32>,
+        ) {
             let clock = self.clock(relay);
             let mut bytes = Vec::new();
             let client = &mut self.clients[relay];
-            client.queue_ordering_pace(pace, frames_per_second, None);
+            client.queue_ordering_pace(pace, frames_per_second, tick_micros);
             client.test_uplink(None, clock, &mut bytes).unwrap();
             self.relays[relay]
                 .process_at(endpoint(&self.clients[relay]), &bytes, unix(clock), clock)
@@ -1563,8 +1655,8 @@ mod tests {
         while game.ordering(0).sealed < 10 || game.ordering(1).sealed < 10 {
             game.step();
         }
-        game.pace(0, KeepingUp, 45);
-        game.pace(1, Behind, 40);
+        game.pace(0, KeepingUp, 45, None);
+        game.pace(1, Behind, 40, None);
         for _ in 0..1500 {
             game.step();
             // Both relays seal whole turns from the same anchor.
@@ -1777,6 +1869,39 @@ mod tests {
         assert_eq!(told(&mut game, 0), 0);
     }
 
+    /// VERA: a relay names another relay's player who cannot keep up once
+    /// that relay reports it, as the player's own relay does at once.
+    #[test]
+    fn a_relay_names_another_relays_player_behind_once_that_relay_reports_it() {
+        use OrderPace::*;
+        let behind = |game: &mut Match, relay: usize| {
+            let clock = game.clock(relay);
+            probe_status(&mut game.relays[relay], &mut game.clients[relay], clock).behind_sources
+        };
+        let mut game = Match::new(false);
+        game.play();
+        for _ in 0..=BEHIND_NOTICE_MS / 1000 {
+            game.pace(1, CatchingUp, 50, Some(5_000));
+            game.now += 999;
+            game.step();
+        }
+        game.pace(1, Behind, 40, Some(40_000));
+        assert_eq!([behind(&mut game, 0), behind(&mut game, 1)], [0, 0b10]);
+        for _ in 0..SILENCE_FORWARD_MS + LINK_MS {
+            game.step();
+        }
+        assert_eq!(behind(&mut game, 0), 0b10);
+        for _ in 0..=BEHIND_CLEAR_MS / 1000 {
+            game.pace(1, KeepingUp, 45, Some(5_000));
+            game.now += 999;
+            game.step();
+        }
+        for _ in 0..SILENCE_FORWARD_MS + LINK_MS {
+            game.step();
+        }
+        assert_eq!([behind(&mut game, 0), behind(&mut game, 1)], [0, 0]);
+    }
+
     #[test]
     fn a_relay_departs_a_silent_relays_players_as_lost_and_plays_on() {
         let mut game = Match::new(false);
@@ -1875,10 +2000,10 @@ mod tests {
                 }]
             ));
             let mut bytes = Vec::new();
-            let current = game.clients[relay].ordering.as_ref().unwrap();
-            let (certificate, agreement) = (current.certificate.clone(), current.agreement);
+            let cert = certificate(&game.relays[relay].key, 3, 2000);
+            let agreement = game.clients[relay].ordering.as_ref().unwrap().agreement;
             game.clients[relay]
-                .configure_ordering(&certificate, agreement, &mut bytes)
+                .configure_ordering(&cert, agreement, &mut bytes)
                 .unwrap();
             assert!(matches!(
                 events(
@@ -1948,16 +2073,22 @@ mod tests {
 
     #[test]
     fn a_follower_hearing_another_link_version_cancels_the_startup() {
-        // The follower's player has sent Ready, or not yet.
-        for ready in [[true; 2], [true, false]] {
+        // The follower's player has sent Ready, or not yet. The coordinator's
+        // first packet comes as a marked relay of this version, or as a relay
+        // of another link version.
+        for (ready, digit) in [
+            ([true; 2], MARKED_LINK_MAGIC[2]),
+            ([true, false], MARKED_LINK_MAGIC[2]),
+            ([true; 2], b'9'),
+            ([true, false], b'9'),
+        ] {
             let mut game = Match::build(false, ready);
-            // The coordinator's first packet, as a relay one link version on.
             let clock = game.clock(0);
             let mut bytes = game.relays[0]
                 .drain_federation(clock, unix(clock))
                 .remove(0)
                 .bytes;
-            bytes[2] += 1;
+            bytes[2] = digit;
             let signed = bytes.len() - MAC_LEN;
             let federation = game.relays[0].rooms[&[5; 16]].federation.as_ref().unwrap();
             let tag = federation
@@ -1980,10 +2111,42 @@ mod tests {
                 let ordering = game.ordering(relay);
                 assert!(
                     ordering.starts_at.is_none() && ordering.finished_at.is_some(),
-                    "relay {relay}, ready {ready:?}"
+                    "relay {relay}, ready {ready:?}, digit {digit}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn pace_history_forwarded_copies_do_not_extend_or_rewind_a_sample() {
+        let mut game = Match::new(false);
+        let mut send = |pace: OrderPace, at: u64, age: u32| {
+            let mut entry = vec![1, 1, pace as u8];
+            entry.extend_from_slice(&35u16.to_le_bytes());
+            entry.extend_from_slice(&8_000u32.to_le_bytes());
+            entry.extend_from_slice(&age.to_le_bytes());
+            let sender = game.relays[1].rooms.get_mut(&[5; 16]).unwrap();
+            let packet = sender
+                .federation
+                .as_mut()
+                .unwrap()
+                .packet(0, PACE_KIND, &entry)
+                .unwrap();
+            game.relays[0]
+                .process_at(game.addresses[1], &packet.bytes, unix(at), at)
+                .unwrap();
+            game.ordering(0).sources[1].pace.unwrap()
+        };
+        send(OrderPace::Behind, 1000, 0);
+        // A delayed second forwarding of the same sample is not new evidence.
+        let repeated = send(OrderPace::Behind, 3600, 500);
+        assert!(repeated.measured_rate(45).is_none());
+        send(OrderPace::KeepingUp, 4000, 0);
+        let older = send(OrderPace::Behind, 4100, 900);
+        assert_eq!(older.pace, OrderPace::KeepingUp);
+        send(OrderPace::Behind, 5000, 0);
+        send(OrderPace::Behind, 6000, 0);
+        assert_eq!(send(OrderPace::Behind, 7000, 0).measured_rate(45), Some(31));
     }
 
     #[test]

@@ -3,12 +3,15 @@
 
 use super::poll_maps;
 use super::{
-    Chat, LiveService, RoomAgreement, StartDataMismatch, WolServiceEvent, begin_start,
-    cancel_pending, canonical_options, decode, decode_relay_grant, decode_watch_grant, end_room,
-    enter_timed_start, fail_start, fail_watch, lobby_names, lobby_says_outdated, local_agreement,
-    local_map_status, maps, notice, prepare_watch, relay_uuid, service_event, wire,
+    Chat, LiveService, OptionsAdmission, RoomAgreement, StartDataMismatch, WolServiceEvent,
+    begin_start, cancel_pending, canonical_options, decode, decode_relay_grant, decode_watch_grant,
+    end_room, enter_timed_start, fail_start, fail_watch, lobby_names, lobby_says_outdated,
+    local_agreement, local_map_status, maps, notice, prepare_watch, relay_uuid, service_event,
+    wire,
 };
 use crate::app::AppState;
+use crate::app::match_runtime::session::MatchSession;
+use crate::app::shell_network_setup::NetworkSetupEvent;
 use crate::app::shell_wol::DecodedRelayGrant;
 use crate::i18n::tr;
 use crate::util::time::Instant;
@@ -18,7 +21,182 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::net::SocketAddrV4;
 
-/// Whether a spawn.ini `[Relay] Ticket` is a watch ticket (docs/spawn.md
+/// The host's room could not be admitted: this game keeps the revision it
+/// had, and the player is told that the room's settings did not apply.
+#[derive(Debug, thiserror::Error)]
+#[error("the host's room could not be admitted: {source}")]
+pub(super) struct RoomNotAdmitted {
+    #[source]
+    source: anyhow::Error,
+}
+
+/// The host's roster and the setup events its options make: the room's
+/// admission of the players the host named. The setup events are made
+/// first, so a roster that does not name this game is refused before the
+/// session takes the host's order.
+pub(super) fn admit_roster(
+    session: &mut MatchSession,
+    options: wire::Options,
+    local: &str,
+) -> Result<Vec<NetworkSetupEvent>> {
+    let names = options
+        .launch
+        .humans
+        .iter()
+        .map(|human| human.name.clone())
+        .collect::<Vec<_>>();
+    let events = options.into_setup_events(local).inspect_err(|_| {
+        log::warn!("Online host options had no admitted local player");
+    })?;
+    session
+        .canonicalize_online_roster(&names)
+        .inspect_err(|_| {
+            log::warn!("Online host options roster was not admitted");
+        })?;
+    Ok(events)
+}
+
+/// The host's options admitted for this game: the roster the host names
+/// and the setup his options make, with the values the room derives from
+/// them. The setup is admitted on a copy of the session, as the LAN host
+/// room admits its options, and the copy is kept only when the admission
+/// held: a refused options event leaves the session exactly as it was.
+fn admit_room_options(
+    state: &mut AppState,
+    room: &mut LiveService,
+    revision: u64,
+    options: wire::Options,
+    local: &str,
+) -> Result<OptionsAdmission> {
+    let mut original = state.match_state.session.clone();
+    std::mem::swap(&mut state.match_state.session, &mut original);
+    let admitted = admit_room_setup(state, room, revision, options, local);
+    if admitted.is_err() {
+        // The admission did not hold: the session this game had is the
+        // one it keeps.
+        std::mem::swap(&mut state.match_state.session, &mut original);
+    }
+    admitted
+}
+
+/// The roster the host names and the setup his options make, applied to
+/// the session this game holds.
+fn admit_room_setup(
+    state: &mut AppState,
+    room: &mut LiveService,
+    revision: u64,
+    mut options: wire::Options,
+    local: &str,
+) -> Result<OptionsAdmission> {
+    let changed = room.options_changed(revision);
+    let authored = options.campaign.is_some();
+    let generated = options.random_map.clone();
+    let host = state.match_state.session.host();
+    // VERA: Quick Match plays the original game, whatever rules its host
+    // sends.
+    if !host && super::lobby::quick_match_runner(state.frontend.wol.as_ref()) {
+        options.launch.options.host_rules = Default::default();
+    }
+    let events = if host {
+        Vec::new()
+    } else {
+        // The host's roster and the setup his options make: a guest takes
+        // them, a host published them.
+        admit_roster(&mut state.match_state.session, options, local)?
+    };
+    // The room's agreement is retired once the options are admitted: a
+    // refused admission leaves the readiness it had.
+    if changed {
+        crate::app::shell_network_setup::invalidate_network_agreement(
+            &mut state.frontend.network_setup_protocol,
+            &mut state.match_state.session,
+        )?;
+    }
+    for event in events {
+        crate::app::shell_network_setup::service_event(state, event).inspect_err(|_| {
+            log::warn!("Online host setup was not admitted");
+        })?;
+    }
+    if authored {
+        maps::cancel(
+            &mut state.frontend,
+            &state.platform.window,
+            &state.match_state.session,
+            room,
+        );
+    } else {
+        maps::received_options(
+            &mut state.frontend,
+            &mut state.match_state.session,
+            room,
+            generated,
+        )?;
+        // VERA: a guest checks the map these options name before
+        // reporting on it, or one that has it reports 0 first and the
+        // host's room says it lacks the map. The host's own upload
+        // still waits for the poll, after the lobby's `map_available`.
+        if !state.match_state.session.host() {
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            );
+            poll_maps(
+                &mut state.frontend,
+                &mut state.dialogs,
+                &state.shell_layout,
+                &state.maps,
+                &state.platform,
+                &state.config,
+                &mut state.match_state,
+                rules_source,
+                &state.shell_rules,
+                &state.process_assets,
+                &state.strings,
+                &state.renderer,
+                room,
+            );
+        }
+    }
+    // The owner is ready without a guest Accept button, but still proves its
+    // own local map and rules to the same server admission gate.
+    let agreement = local_agreement(
+        &state.frontend,
+        state.config.game_config(),
+        &state.match_state.session,
+        &mut state.process_assets,
+        revision,
+    )?;
+    let status = local_map_status(
+        &state.match_state.session,
+        state.frontend.wol.as_ref(),
+        room,
+    );
+    Ok(OptionsAdmission {
+        agreement,
+        status,
+        host: state.match_state.session.host(),
+    })
+}
+
+/// The room is told that this game could not take the host's options, so
+/// the host knows why this player never readies up. It is said once for a
+/// revision: the lobby may repeat an options event.
+fn tell_room_of_the_refusal(state: &mut AppState, room: &mut LiveService, revision: u64) {
+    if room.refused_options == Some(revision) {
+        return;
+    }
+    room.refused_options = Some(revision);
+    let text = tr("VERA:RoomSettingsNotTaken");
+    super::requests::send_chat(
+        room,
+        state.frontend.wol.as_ref(),
+        crate::ui::wol_chat::WolChatLine::Say(text.encode_utf16().collect()),
+        Vec::new(),
+        false,
+    );
+}
+
+/// Whether a spawn.ini `[Relay] Ticket` is a watch ticket (docs/en/spawn.md
 /// "Watching"): the relay protocol's own parser decides, not a version byte
 /// copied here.
 pub(crate) fn relay_ticket_is_watch(ticket: &str) -> bool {
@@ -56,7 +234,7 @@ pub(super) fn apply_event(
     kind: &str,
     payload: Value,
 ) -> Result<()> {
-    // A launcher's watcher hears only its renewals (docs/spawn.md "Watching").
+    // A launcher's watcher hears only its renewals (docs/en/spawn.md "Watching").
     if service.spawned_watch.is_some() && kind != "watch_renewed" {
         return Ok(());
     }
@@ -75,7 +253,7 @@ pub(super) fn apply_event(
             }
             let grant = decode_relay_grant(&renewed.relay, &renewed.match_id, &service.player_id)?;
             crate::app::lan_service::renew_online_relay(
-                state,
+                &mut state.match_state,
                 renewed.relay.address,
                 &grant.ticket,
                 grant.key,
@@ -89,9 +267,26 @@ pub(super) fn apply_event(
                 .context("missing watch match")?
                 .to_owned();
             relay_uuid(&id)?;
-            let awaited = super::lobby::awaits_watch(state, &id);
+            let awaited = super::lobby::awaits_watch(state.frontend.wol.as_ref(), &id);
             if let Err(error) = service.receive_watch_start(&id, awaited, || {
-                let start = prepare_watch(state, decode(payload)?)?;
+                let rules_source = crate::app::shell_rules::RulesSource::of(
+                    state.frontend.shell_route,
+                    &state.frontend.screen,
+                );
+                let start = prepare_watch(
+                    &mut state.frontend,
+                    &mut state.dialogs,
+                    &state.shell_layout,
+                    &state.maps,
+                    state.config.game_config(),
+                    &mut state.match_state,
+                    rules_source,
+                    &state.shell_rules,
+                    &state.process_assets,
+                    &state.strings,
+                    &state.renderer,
+                    decode(payload)?,
+                )?;
                 if let Some(lobby) = state
                     .frontend
                     .wol
@@ -103,7 +298,18 @@ pub(super) fn apply_event(
                 Ok(start)
             }) {
                 log::warn!("Could not watch the match: {error:#}");
-                fail_watch(state, service, "VERA:WatchCouldNotStart");
+                fail_watch(
+                    &mut state.shell_art,
+                    &mut state.frontend,
+                    &mut state.dialogs,
+                    &state.shell_layout,
+                    &state.maps,
+                    &state.platform.window,
+                    &mut state.match_state,
+                    &state.strings,
+                    service,
+                    "VERA:WatchCouldNotStart",
+                );
             }
         }
         "watch_renewed" => {
@@ -123,7 +329,7 @@ pub(super) fn apply_event(
             }
             let grant = decode_watch_grant(&renewed.relay, &renewed.match_id)?;
             crate::app::lan_service::renew_online_relay(
-                state,
+                &mut state.match_state,
                 renewed.relay.address,
                 &grant.ticket,
                 grant.key,
@@ -132,7 +338,7 @@ pub(super) fn apply_event(
             service.relay_granted(crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32);
         }
         // The public lobby this player visits from a game room, whose state
-        // stays as it is (docs/lobby-protocol.md "Visiting the lobby").
+        // stays as it is (docs/en/lobby-protocol.md "Visiting the lobby").
         "joined" if payload["visit"].as_bool() == Some(true) => {
             let joined: wire::Joined = decode(payload)?;
             let members = joined
@@ -182,7 +388,12 @@ pub(super) fn apply_event(
                     &tr("VERA:OnlineRoomClosedWhileLoading"),
                 );
             }
-            end_room(state, service);
+            end_room(
+                &mut state.frontend,
+                &state.platform.window,
+                &mut state.match_state,
+                service,
+            );
             service.room = RoomAgreement::default();
             if state
                 .frontend
@@ -220,7 +431,7 @@ pub(super) fn apply_event(
             );
         }
         // The room's host left and the lobby made another player its host
-        // (docs/lobby-protocol.md "Host handover"): what this game agreed
+        // (docs/en/lobby-protocol.md "Host handover"): what this game agreed
         // with the old host is gone, and the room opens again.
         "host_changed" => {
             #[derive(Deserialize)]
@@ -231,7 +442,12 @@ pub(super) fn apply_event(
             let p: Payload = decode(payload)?;
             service.room = RoomAgreement::default();
             service.start_preparation = None;
-            maps::cancel(state, service);
+            maps::cancel(
+                &mut state.frontend,
+                &state.platform.window,
+                &state.match_state.session,
+                service,
+            );
             service_event(
                 state,
                 WolServiceEvent::HostChanged {
@@ -273,85 +489,44 @@ pub(super) fn apply_event(
             service_event(state, WolServiceEvent::UserLeft(name));
         }
         "options" => {
-            let mut p: wire::OptionsEvent = decode(payload).inspect_err(|_| {
+            let p: wire::OptionsEvent = decode(payload).inspect_err(|_| {
                 log::warn!("Online host options could not be decoded");
             })?;
             if p.revision < service.revision {
                 return Ok(());
             }
-            let changed = p.revision != service.revision || service.room.accepted_options.is_none();
             let canonical = canonical_options(&p.options)?;
-            if let Some(start) = service.start_preparation.as_mut()
-                && !start.accept_options(p.revision, &canonical)
-                && start.revision.is_some()
-            {
+            let revision = p.revision;
+            // The room admits the host's options before it commits to
+            // them: a refused admission leaves the room at the revision
+            // it had, so the host's next options are admitted again
+            // instead of taken for an echo of the ones that failed.
+            // The admission borrows the state for the call and gives it
+            // back, so the refusal below can still read the session.
+            let state_ref = &mut *state;
+            let admitted = service.admit_options(revision, &canonical, move |room| {
+                admit_room_options(state_ref, room, revision, p.options, &local)
+            });
+            if let Err(source) = admitted {
+                // The room is told once for this revision, so the host
+                // knows why this player never readies up.
+                if !state.match_state.session.host() {
+                    tell_room_of_the_refusal(state, service, revision);
+                }
+                return Err(anyhow::Error::new(RoomNotAdmitted { source }));
+            }
+            // The start this room prepares with is these options, or it is
+            // abandoned: a room that took them cannot start with the ones
+            // it left.
+            let mut abandons_start = false;
+            if let Some(start) = service.start_preparation.as_mut() {
+                abandons_start =
+                    !start.accept_options(revision, &canonical) && start.revision.is_some();
+            }
+            if abandons_start {
                 service.start_preparation = None;
                 fail_start(state, &tr("VERA:SettingsChangedWhileStarting"));
             }
-            service.revision = p.revision;
-            if service
-                .room
-                .pending_choices
-                .as_ref()
-                .is_some_and(|choices| choices.answered_by(&canonical))
-            {
-                service.room.pending_choices = None;
-            }
-            service.room.accepted_options = Some(canonical);
-            let authored = p.options.campaign.is_some();
-            if changed {
-                service.room.last_ready_request = None;
-                crate::app::shell_network_setup::invalidate_network_agreement(state)?;
-            }
-            let generated = p.options.random_map.clone();
-            if !state.match_state.session.host() {
-                // VERA: Quick Match plays the original game, whatever rules
-                // its host sends.
-                if super::lobby::quick_match_runner(state) {
-                    p.options.launch.options.host_rules = Default::default();
-                }
-                let names = p
-                    .options
-                    .launch
-                    .humans
-                    .iter()
-                    .map(|human| human.name.clone())
-                    .collect::<Vec<_>>();
-                state
-                    .match_state
-                    .session
-                    .canonicalize_online_roster(&names)
-                    .inspect_err(|_| {
-                        log::warn!("Online host options roster was not admitted");
-                    })?;
-                let events = p.options.into_setup_events(&local).inspect_err(|_| {
-                    log::warn!("Online host options had no admitted local player");
-                })?;
-                for event in events {
-                    crate::app::shell_network_setup::service_event(state, event).inspect_err(
-                        |_| {
-                            log::warn!("Online host setup was not admitted");
-                        },
-                    )?;
-                }
-            }
-            if authored {
-                maps::cancel(state, service);
-            } else {
-                maps::received_options(state, service, generated)?;
-                // VERA: a guest checks the map these options name before
-                // reporting on it, or one that has it reports 0 first and the
-                // host's room says it lacks the map. The host's own upload
-                // still waits for the poll, after the lobby's `map_available`.
-                if !state.match_state.session.host() {
-                    poll_maps(state, service);
-                }
-            }
-            // The owner is ready without a guest Accept button, but still proves its
-            // own local map and rules to the same server admission gate.
-            let agreement = local_agreement(state, service.revision)?;
-            let status = local_map_status(state, service);
-            service.publish_options_agreement(agreement, status, state.match_state.session.host());
         }
         "choices" => {
             #[derive(Deserialize)]
@@ -370,7 +545,7 @@ pub(super) fn apply_event(
                 },
             );
         }
-        // The lobby's answer to the host's `/balance` (docs/lobby-protocol.md).
+        // The lobby's answer to the host's `/balance` (docs/en/lobby-protocol.md).
         "balance" => {
             #[derive(Deserialize)]
             struct Team {
@@ -431,7 +606,26 @@ pub(super) fn apply_event(
             let total = payload["byte_length"]
                 .as_u64()
                 .ok_or_else(|| anyhow!("missing map length"))?;
-            maps::available(state, service, digest, usize::try_from(total)?);
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.shell_route,
+                &state.frontend.screen,
+            );
+            maps::available(
+                &mut state.frontend,
+                &mut state.dialogs,
+                &state.shell_layout,
+                &state.maps,
+                &state.platform.window,
+                &mut state.match_state,
+                rules_source,
+                &state.shell_rules,
+                &state.process_assets,
+                &state.strings,
+                &state.renderer,
+                service,
+                digest,
+                usize::try_from(total)?,
+            );
         }
         "chat" => {
             let p: Chat = decode(payload)?;
@@ -450,11 +644,26 @@ pub(super) fn apply_event(
                 );
                 return Ok(());
             }
-            let options = p
-                .hosted_pairing(&local)
-                .and_then(|pairing| super::quick_match::online_start_options(state, pairing));
+            let options = p.hosted_pairing(&local).and_then(|pairing| {
+                let rules = crate::app::shell_rules::active_rules(
+                    crate::app::shell_rules::RulesSource::of(
+                        state.frontend.shell_route,
+                        &state.frontend.screen,
+                    ),
+                    &state.shell_rules,
+                    &state.match_state.sim_runtime,
+                );
+                super::quick_match::online_start_options(
+                    &state.frontend,
+                    &state.maps,
+                    state.config.game_config(),
+                    rules,
+                    &state.process_assets,
+                    pairing,
+                )
+            });
             if p.announces_release() {
-                lobby_says_outdated(state);
+                lobby_says_outdated(&mut state.frontend, state.external_launch.is_external());
             }
             let warning = p.warns_of_other_game();
             service_event(
@@ -538,7 +747,19 @@ pub(super) fn apply_event(
         "game_started" => {
             let admitted = service.receive_lobby_start(payload, |service, start| {
                 // The lobby ended a visit to the public lobby for the match.
-                super::lobby::visit_ends(state);
+                super::lobby::visit_ends(
+                    &mut state.shell_art,
+                    &mut state.frontend,
+                    &mut state.dialogs,
+                    &state.shell_layout,
+                    &state.maps,
+                    &state.platform.window,
+                    &state.match_state,
+                    &state.shell_rules,
+                    &state.process_assets,
+                    &state.strings,
+                    &state.renderer,
+                );
                 begin_start(state, service, start)
             });
             if let Err(error) = admitted {
@@ -558,7 +779,27 @@ pub(super) fn apply_event(
                 } else {
                     // A delayed callback after leaving its setup may finish
                     // only its match. Never leave the player's current room.
-                    notice(state, &tr(line));
+                    let rules = crate::app::shell_rules::active_rules(
+                        crate::app::shell_rules::RulesSource::of(
+                            state.frontend.shell_route,
+                            &state.frontend.screen,
+                        ),
+                        &state.shell_rules,
+                        &state.match_state.sim_runtime,
+                    );
+                    notice(
+                        &mut state.frontend,
+                        &mut state.dialogs,
+                        &state.shell_layout,
+                        &state.maps,
+                        &state.platform.window,
+                        &state.match_state,
+                        rules,
+                        &state.process_assets,
+                        &state.strings,
+                        &state.renderer,
+                        &tr(line),
+                    );
                 }
             }
         }
@@ -575,7 +816,7 @@ pub(super) fn apply_event(
                 "unadmitted start"
             );
             if !pending.probes_started {
-                crate::app::lan_service::begin_online_latency_probe(state)?;
+                crate::app::lan_service::begin_online_latency_probe(&mut state.match_state)?;
                 pending.probes_started = true;
                 pending.deadline = Instant::now() + service.relay_timeout;
             }
@@ -600,7 +841,7 @@ pub(super) fn apply_event(
             );
             let grant = decode_relay_grant(&timing.relay, &timing.match_id, &service.player_id)?;
             crate::app::lan_service::renew_online_relay(
-                state,
+                &mut state.match_state,
                 timing.relay.address,
                 &grant.ticket,
                 grant.key,
@@ -624,22 +865,47 @@ pub(super) fn apply_event(
                 names.as_deref().unwrap_or_default()
             );
             if service.pending.is_none()
-                && crate::app::shell_network_setup::verify(state).is_none()
+                && crate::app::shell_network_setup::verify(
+                    state.frontend.network_setup_protocol.as_ref(),
+                )
+                .is_none()
                 && state.frontend.network_setup_protocol.is_none()
             {
                 // This game already failed the start and left the room: only
                 // the lobby's names are new.
                 if let Some(names) = names {
-                    crate::app::shell_wol::add_problem_line(state, names);
+                    crate::app::shell_wol::add_problem_line(state.frontend.wol.as_mut(), names);
                 }
                 return Ok(());
             }
             let line = tr(service.start_rejected_line(reason));
             let text = names.map_or_else(|| line.clone(), |names| format!("{line} {names}"));
-            cancel_pending(state, service);
+            cancel_pending(&mut state.frontend, &mut state.match_state, service);
             fail_start(state, &text);
         }
-        "error" => notice(state, &tr("VERA:OnlineServiceRefused")),
+        "error" => {
+            let rules = crate::app::shell_rules::active_rules(
+                crate::app::shell_rules::RulesSource::of(
+                    state.frontend.shell_route,
+                    &state.frontend.screen,
+                ),
+                &state.shell_rules,
+                &state.match_state.sim_runtime,
+            );
+            notice(
+                &mut state.frontend,
+                &mut state.dialogs,
+                &state.shell_layout,
+                &state.maps,
+                &state.platform.window,
+                &state.match_state,
+                rules,
+                &state.process_assets,
+                &state.strings,
+                &state.renderer,
+                &tr("VERA:OnlineServiceRefused"),
+            )
+        }
         _ => {}
     }
     Ok(())

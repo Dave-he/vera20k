@@ -11,7 +11,8 @@
 //
 // Bind groups:
 //   group 0: camera uniform
-//   group 1: atlas (R8Uint)
+//   group 1: atlas (R8Uint), and VERA's HD page beside it (R8Uint, 1x1 when
+//   the page has none)
 //   group 2: palette (Rgba8UnormSrgb) + house_ramp (Rgba8UnormSrgb) + sampler
 //   (sRGB format → sampler returns linear RGB; the tint is applied after
 //   re-encoding to sRGB, the space gamemd's LightConvert scales in)
@@ -31,6 +32,10 @@ struct Camera {
 @group(0) @binding(0) var<uniform> camera: Camera;
 
 @group(1) @binding(0) var atlas: texture_2d<u32>;
+// VERA-only, experimental (docs/en/zoom-one-pass.md): the page's pictures at
+// twice the resolution (`vxl_raster::VxlHd`, `UnitAtlas::upload`), 0 where a
+// picture has none; a 1x1 placeholder on a page without any.
+@group(1) @binding(1) var atlas_hd: texture_2d<u32>;
 
 @group(2) @binding(0) var palette: texture_2d<f32>;
 @group(2) @binding(1) var house_ramp: texture_2d<f32>;
@@ -94,11 +99,11 @@ fn vs_main(
     );
 
     let local: vec2f = quad_pos[idx];
-    let is_zoomed: bool = abs(camera.zoom - 1.0) >= 0.001;
-    // Match the exact source scale used by the other tactical blitters.
-    let raw_pos: vec2f = (instance.position + local * instance.size
-        - camera.camera_pos) * camera.zoom;
-    let pixel_pos: vec2f = select(raw_pos, floor(raw_pos + vec2f(0.5, 0.5)), !is_zoomed);
+    // Snap the corners to whole world pixels, then scale by the zoom: each
+    // world pixel is one zoom-sized block (docs/en/zoom-one-pass.md), the same
+    // rounding as the other tactical blitters; at zoom 1 the plain rounding.
+    let pixel_pos: vec2f = world_block_corner(instance.position + local * instance.size
+        - camera.camera_pos);
 
     // Convert pixel to clip space (matches batch_shader convention).
     let clip_x: f32 = (pixel_pos.x / camera.screen_size.x) * 2.0 - 1.0;
@@ -133,59 +138,19 @@ fn vs_main(
 
 
 fn native_candidate(in: VertexOutput) -> i32 {
-    var rect_top: f32 = in.rect_top_height.x;
-    var height: i32 = max(i32(round(in.rect_top_height.y)), 1);
-    var gradient: u32 = in.z_gradient & 0xFFu;
-    var z_adjust: i32 = i32(round(in.z_adjust));
-    // Unit final composite 0x73B140: full-width upper h-16 then bottom 16,
-    // seeded independently by Standard_SHP_blitter. A shared rectangle across
-    // hull/turret/barrel makes their depth decision identical at every pixel.
-    // Retain full quads/UVs so both regions sample the same source pixel grid.
-    if ((in.z_gradient & 0x400u) != 0u) {
-        rect_top = round(rect_top);
-        if (height > 16) {
-            let boundary: f32 = rect_top + f32(height - 16);
-            if (in.world_pos.y < boundary) {
-                height = height - 16;
-                gradient = 0u;
-                z_adjust = z_adjust - 5;
-            } else {
-                rect_top = boundary;
-                height = 16;
-                gradient = 2u;
-            }
-        }
+    // fx_params.w is this voxel body's tactical clip height in world pixels,
+    // supplied from the actual scissor. Zero retains the whole viewport for
+    // offscreen callers. Do not bake the sidebar/footer size into this
+    // shader or infer it from atlas storage padding.
+    let view_top: f32 = camera.camera_pos.y + camera.native_z_origin_y;
+    let candidate: vec2i = unit_composite_candidate(in.rect_top_height, in.world_pos.y,
+        in.z_gradient, in.z_adjust,
+        view_rows(view_top, in.fx_params.w, camera.screen_size.y / camera.zoom),
+        native_z_origin_row(view_top, camera.native_z_pan));
+    if (candidate.y == 0) {
+        discard;
     }
-    // Every voxel body blit (0x1000, split or not) is a Bit_Blit, which clips
-    // its rectangle to the tactical view before seeding (0x00437461, then
-    // 0x004374BB..0x004375A7). Its bottom-seeded walk follows the clipped bottom.
-    if ((in.z_gradient & 0x1400u) != 0u) {
-        rect_top = round(rect_top);
-        // fx_params.w is this voxel body's tactical clip height in world
-        // pixels, supplied from the actual scissor. Zero retains the whole
-        // viewport for offscreen callers. Do not bake the sidebar/footer size
-        // into this shader or infer it from atlas storage padding.
-        let view: vec2i = view_rows(camera.camera_pos.y + camera.native_z_origin_y,
-            in.fx_params.w, camera.screen_size.y / camera.zoom);
-        let region_top: f32 = rect_top;
-        let region_bottom: f32 = rect_top + f32(height);
-        let bottom: f32 = min(region_bottom, f32(view.y));
-        rect_top = max(rect_top, f32(view.x));
-        height = i32(bottom - rect_top);
-        // Only actual tactical clip intersections cut coverage; the full quad
-        // and existing row clamp own natural edges. Re-testing those edges
-        // against interpolated coordinates can discard a boundary source row.
-        if (height <= 0
-            || (rect_top > region_top && in.world_pos.y < rect_top)
-            || (bottom < region_bottom && in.world_pos.y >= bottom)) {
-            discard;
-        }
-    }
-    let screen_top: i32 = i32(round(rect_top))
-        - native_z_origin_row(camera.camera_pos.y + camera.native_z_origin_y, camera.native_z_pan);
-    let row: i32 = clamp(i32(floor(in.world_pos.y - rect_top)), 0, height - 1);
-    let z: i32 = native_row_z(gradient, screen_top, height, z_adjust, row);
-    return z;
+    return candidate.x;
 }
 
 // PackedSpriteGpu keeps this shared prefix up to apply_fx; source-palette
@@ -199,6 +164,25 @@ fn voxel_source_rgb(index: u32, remap_row: u32, source_palette: u32) -> vec3f {
         return textureLoad(house_ramp, vec2i(i32(index - 16u), i32(remap_row)), 0).rgb;
     }
     return textureLoad(palette, vec2i(i32(index), i32(source_palette)), 0).rgb;
+}
+
+// The palette index at `uv`. VERA-only, experimental (docs/en/zoom-one-pass.md):
+// while the camera zooms in (only the one-pass battlefield draws with a zoom
+// above 1) a page with an HD page reads the HD index there instead, so a
+// model with more voxels than its 1x picture has pixels shows them. The 1x
+// picture keeps the silhouette: a 1x hole stays a hole, and an HD hole shows
+// the 1x index. Palette, house ramp, light and Z are the 1x pixel's. Before
+// `apply_fx`: the packed voxel raster shares this prefix (`terrain_packed_voxel.wgsl`).
+fn voxel_byte_at(uv: vec2f) -> u32 {
+    let atlas_size: vec2f = vec2f(textureDimensions(atlas));
+    let byte = textureLoad(atlas, vec2i(uv * atlas_size), 0).r;
+    let hd_size = textureDimensions(atlas_hd);
+    if byte == 0u || camera.zoom <= 1.0 || hd_size.x <= 1u {
+        return byte;
+    }
+    let hd_coord = vec2i(clamp(uv * vec2f(hd_size), vec2f(0.0), vec2f(hd_size) - 1.0));
+    let hd = textureLoad(atlas_hd, hd_coord, 0).r;
+    return select(byte, hd, hd != 0u);
 }
 
 fn apply_fx(color: vec4f, _flags: u32, params: vec4f) -> vec4f {
@@ -233,9 +217,7 @@ struct FragOutput {
 };
 
 fn voxel_byte(in: VertexOutput) -> u32 {
-    let atlas_size: vec2f = vec2f(textureDimensions(atlas));
-    let atlas_coord: vec2i = vec2i(in.atlas_uv * atlas_size);
-    return textureLoad(atlas, atlas_coord, 0).r;
+    return voxel_byte_at(in.atlas_uv);
 }
 
 // The Z-read pipeline. A candidate above 65535 never draws and a negative

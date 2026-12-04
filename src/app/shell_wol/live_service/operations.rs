@@ -100,18 +100,20 @@ impl LiveService {
             auth_attempt: 0,
             revision: 0,
             room: RoomAgreement::default(),
-            campaign_rooms: false,
             start_preparation: None,
+            refused_options: None,
             locally_refused_start: false,
             player_id: String::new(),
             member_ids: BTreeMap::new(),
             pending: None,
             match_id: None,
+            switching_room: None,
             finishing: None,
             leaving: None,
             logging_out: None,
             next_renewal_attempt: None,
             relay_renewal_due: None,
+            relay_lapses_at: None,
             maps: Default::default(),
             translations: Translations::default(),
             spawned: false,
@@ -197,7 +199,7 @@ impl LiveService {
     }
 
     pub(super) fn send_command(&self, id: u64, operation: &'static str, payload: Value) {
-        // A launcher's watcher's bearer acts as no player (docs/spawn.md
+        // A launcher's watcher's bearer acts as no player (docs/en/spawn.md
         // "Watching"); the worker refuses its commands too.
         if self.spawned_watch.is_some() {
             return;
@@ -263,6 +265,7 @@ impl LiveService {
         }
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
+        self.relay_lapses_at = None;
         let payload = self.finish_payload(&match_id, now);
         self.back_to_room = false;
         self.network_quality = None;
@@ -325,9 +328,9 @@ impl LiveService {
     /// The lobby's `finish` is `{match_id}`, with `back_to_room` when the
     /// player returns to the room it kept and `network_quality` when the match
     /// played; a spawned match adds its local result for the launcher
-    /// (docs/spawn.md), and a lobby match that ended its local result,
+    /// (docs/en/spawn.md), and a lobby match that ended its local result,
     /// `winners` and `ended_ago`, the whole seconds since its result was
-    /// decided at `now`, for the ranked ladder (docs/lobby-protocol.md).
+    /// decided at `now`, for the ranked ladder (docs/en/lobby-protocol.md).
     pub(super) fn finish_payload(&self, match_id: &str, now: Instant) -> Value {
         let mut payload = json!({"match_id":match_id});
         if self.back_to_room {
@@ -514,7 +517,14 @@ impl LiveService {
     pub(super) fn relay_granted(&mut self, now_ms: u32) {
         let renew_after = (RELAY_GRANT_LIFETIME - RELAY_RENEWAL_MARGIN).as_millis() as u32;
         self.relay_renewal_due = Some(now_ms.wrapping_add(renew_after));
+        self.relay_lapses_at = Some(now_ms.wrapping_add(RELAY_GRANT_LIFETIME.as_millis() as u32));
         self.next_renewal_attempt = None;
+    }
+
+    /// The newest gameplay grant lapsed by `now_ms`; false with none.
+    pub(super) fn relay_pass_lapsed(&self, now_ms: u32) -> bool {
+        self.relay_lapses_at
+            .is_some_and(|lapses_at| deadline_reached(now_ms, lapses_at))
     }
 
     /// The lobby already reserved this match's place. Release it if its start
@@ -557,6 +567,7 @@ impl LiveService {
         };
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
+        self.relay_lapses_at = None;
         self.command("unwatch", json!({"match_id":watching.match_id}));
         true
     }
@@ -578,9 +589,11 @@ impl LiveService {
         };
         // Short-lived grants renew before expiry. Retry a missing reply without
         // replacing the live route or resetting the event cursor.
-        // Windows' timeGetTime wraps this 32-bit word every 49.7 days.
-        let reached = |deadline: u32| now_ms.wrapping_sub(deadline) as i32 >= 0;
-        if !reached(due) || self.next_renewal_attempt.is_some_and(|next| !reached(next)) {
+        if !deadline_reached(now_ms, due)
+            || self
+                .next_renewal_attempt
+                .is_some_and(|next| !deadline_reached(now_ms, next))
+        {
             return;
         }
         let match_id = match_id.clone();
@@ -702,4 +715,10 @@ impl LiveService {
             self.send_command(id, operation, payload);
         }
     }
+}
+
+/// `deadline` on the low 32 bits of frame_pacer::wall_clock_ms has come by
+/// `now_ms`. Windows' timeGetTime wraps this word every 49.7 days.
+fn deadline_reached(now_ms: u32, deadline: u32) -> bool {
+    now_ms.wrapping_sub(deadline) as i32 >= 0
 }

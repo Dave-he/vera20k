@@ -5,7 +5,7 @@
 //! live SHP emitter, including its map/TMP depth inputs. CAOS has separate controls.
 
 use super::super::draw_plan_lowering::{
-    NativeDisplayOrder, ObjectPieceInstance, PlannedObjectInstance, lower_object_instances,
+    NativeDisplayOrder, ObjectPieceInstance, PlannedObjects, lower_object_instances,
 };
 use super::*;
 use crate::app::presentation::instances::{ShpInputs, build_shp_instances_from_inputs};
@@ -494,7 +494,8 @@ fn render_original_body_pixels(
             let gi = sim.entities().get(1).unwrap();
             let presented = crate::app::presentation::frame::PresentationFrame::capture(
                 &runtime,
-                &Default::default(), false,
+                &Default::default(),
+                false,
             );
             let gi_record = presented.object(1).unwrap();
             let before = sim.state_hash();
@@ -527,7 +528,7 @@ fn render_original_body_pixels(
                 .expect("actual sequence frame in production atlas");
             let parent = order.object_draw(1, SpriteEncoding::Plain).unwrap();
             assert_eq!(parent.policy.render_z, RenderZPolicy::ReadOnly);
-            let extra = body_extra_light(gi, &rules, &sim, None);
+            let extra = body_extra_light(gi_record, &rules, sim, None);
             let light = body_palette_light(&light_grid, (10, 20), extra);
             let (tint, light) = techno_effect_light(
                 gi_record,
@@ -560,7 +561,10 @@ fn render_original_body_pixels(
                 "{name}: original caller word"
             );
             let anchor = if join_viewport {
-                let (x, y) = crate::render::locomotor_visual::screen_position(gi);
+                let (x, y) = crate::render::locomotor_visual::screen_position(
+                    gi,
+                    crate::render::locomotor_visual::HighTerrainLift::Native,
+                );
                 if let Some(point) = row["admission"]["point"].as_array() {
                     assert_eq!(
                         [x - view.camera_pos[0], y - view.camera_pos[1]],
@@ -575,13 +579,15 @@ fn render_original_body_pixels(
             let position = [anchor[0] + entry.offset_x, anchor[1] + entry.offset_y];
             let gradient = pack_z_gradient(ZGradient::Vertical, false);
             assert_eq!(gradient, int(&body["gradient"]) as u32);
-            let mut objects = Vec::new();
+            let mut objects = PlannedObjects::default();
             if production {
                 let voxel_images =
                     RefCell::new(crate::render::voxel_image_cache::VoxelImageCache::default());
                 let zshape_skips = std::cell::RefCell::default();
                 build_shp_instances_from_inputs(
                     &ShpInputs {
+                        motion: None,
+                        diagnostics: None,
                         runtime: &runtime,
                         frame: &presented,
                         atlas: Some(&atlas),
@@ -597,7 +603,6 @@ fn render_original_body_pixels(
                             crate::app::presentation::render::tactical_world_viewport(
                                 view.camera_pos,
                                 [0, 0, size[0], size[1]],
-                                None,
                             ),
                         axis: crate::render::batch::DepthAxis::NONE,
                         local_owner: Some("PreparedHouse"),
@@ -605,12 +610,13 @@ fn render_original_body_pixels(
                         lighting: &light_grid,
                         house_colors: &house_colors,
                         building_zshape: None,
+                        model_frame: None,
                     },
                     &mut objects,
                     &order,
                 );
             } else {
-                objects.push(PlannedObjectInstance::object(
+                objects.object(
                     parent,
                     vec![ObjectPieceInstance {
                         target: ObjectTexture::ShpPage(entry.page as usize),
@@ -631,7 +637,7 @@ fn render_original_body_pixels(
                             ..Default::default()
                         },
                     }],
-                ));
+                );
             }
             let layers = lower_object_instances(objects);
             let layer = &layers[2];

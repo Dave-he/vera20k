@@ -1,5 +1,5 @@
-//! One object's draw transform at the current binary frame, read fresh for
-//! each draw and never retained across draws.
+//! An object's draw transform at a committed simulation frame. Visible moving units
+//! can sample it between ticks through `unit_motion`.
 
 use crate::sim::game_entity::GameEntity;
 
@@ -62,8 +62,14 @@ fn fly_bank_direction(
 }
 
 impl RenderPose {
-    pub(crate) fn read(entity: &GameEntity, frame: u32) -> Self {
-        let (x, y) = crate::render::locomotor_visual::screen_position(entity);
+    /// `entity`'s pose at binary `frame`, its buildings on high terrain
+    /// placed as `high_terrain` says.
+    pub(crate) fn read(
+        entity: &GameEntity,
+        frame: u32,
+        high_terrain: crate::render::locomotor_visual::HighTerrainLift,
+    ) -> Self {
+        let (x, y) = crate::render::locomotor_visual::screen_position(entity, high_terrain);
         let body = body_draw_facing(entity, frame);
         Self {
             screen: [x, y],
@@ -81,8 +87,10 @@ impl RenderPose {
                 .map_or(0., |r| r.draw_pitch()),
             visual_lift: f32::from(entity.ion_blast_lift_pixels()),
             recoil: entity.voxel_recoil(),
-            slope: crate::sim::movement::slope_transition::state_for_entity(entity)
-                .map(|s| s.render_phase(frame.wrapping_sub(1))),
+            slope: crate::sim::movement::slope_transition::phase_for_entity(
+                entity,
+                frame.wrapping_sub(1),
+            ),
             turret: entity
                 .barrel_facing
                 .as_ref()

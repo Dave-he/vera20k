@@ -136,7 +136,8 @@ fn emit(
     let building = sim.entities().get(plant).unwrap();
     let frame = crate::app::presentation::frame::PresentationFrame::capture(
         &scene.runtime,
-        &Default::default(), false,
+        &Default::default(),
+        false,
     );
     let record = frame.object(plant).unwrap();
     let order = NativeDisplayOrder::from_world(&sim, None);
@@ -153,7 +154,7 @@ fn emit(
     let local_owner = sim.session().current_house();
     let viewer = local_owner.map(|owner| sim.interner().resolve(owner));
     let mut observer = super::super::helpers::observer_draw_context(
-        sim,
+        sim.client_world(),
         building,
         viewer,
         local_owner,
@@ -170,7 +171,7 @@ fn emit(
     let mut house_colors = crate::map::houses::HouseColorMap::new();
     house_colors.insert(OWNER.to_owned(), HouseColorIndex(0));
     let hidden = Default::default();
-    let mut prepared = Vec::new();
+    let mut prepared = PlannedObjects::default();
     // Use the application's binding/material preparation and one shared Display
     // admission walk. Preparing a slot neither consumes the FPS latch nor makes
     // the prepared piece visible before its actual retained encounter.
@@ -208,13 +209,10 @@ fn emit(
         0,
         detail_level as i32,
     );
-    let prepared = prepared
-        .into_iter()
-        .map(|parent| (parent.parent.id, parent))
-        .collect();
-    let mut parents = Vec::new();
+    let mut parents = PlannedObjects::default();
     build_display_effect_instances(
         &DisplayEffectInputs {
+            unit_motion: None,
             sim,
             frame: &frame,
             rules,

@@ -139,7 +139,14 @@ impl PreparedSavedGame {
             ));
         }
         let theater_name = snapshot.session().theater().to_owned();
-        let theater = theater::load_theater(assets, &theater_name).ok_or_else(|| {
+        let theater = theater::load_theater_with_bundled_ice(
+            assets,
+            &theater_name,
+            saved.map().uses_bundled_ice(),
+            false,
+        )
+        .map_err(|error| PreparedLoadError::Resources(format!("{error:#}")))?
+        .ok_or_else(|| {
             PreparedLoadError::Resources(format!("cannot load theater {theater_name}"))
         })?;
         let mut rules = view
@@ -164,8 +171,11 @@ impl PreparedSavedGame {
         .map_err(|error| PreparedLoadError::Resources(error.to_string()))?;
         // Asset-dependent simulation metadata participates in this digest.
         // Compare after binding, not against the outgoing world's rules.
+        // A converted save takes the rules this game has.
         let expected = rules.simulation_config_hash();
-        if snapshot.rules_hash != expected {
+        if snapshot.rules_hash != expected
+            && snapshot.rules_hash != crate::sim::snapshot::migration::CONVERTED_RULES_HASH
+        {
             return Err(SnapshotError::RulesMismatch {
                 expected,
                 found: snapshot.rules_hash,
@@ -355,6 +365,12 @@ impl PreparedSavedGame {
             Some(&theater.iso_palette),
             Some(&theater.unit_palette),
             Some(&theater.tiberium_palette),
+            // The browser build's: rubble for the match's building types alone.
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            Some(&crate::render::sprite_atlas_demand::sim_match_object_types(
+                &world.simulation,
+                rules,
+            )),
         );
         let mut presentation = init_helpers::finish_presentation_assets(
             gpu,
@@ -450,3 +466,8 @@ impl PreparedSavedGame {
 #[cfg(all(test, tests_app))]
 #[path = "resource_load_tests.rs"]
 mod tests;
+
+// These files were written by the stock desktop release configurations.
+#[cfg(all(test, tests_app))]
+#[path = "release_save_tests.rs"]
+mod release_save_tests;

@@ -81,12 +81,14 @@ pub(crate) mod house_threat;
 pub(crate) mod hunter_seeker;
 pub mod intern;
 pub(crate) mod kamikaze; // missiles out of their launcher's control (0x00ABC5F8)
-pub(crate) mod lifecycle_request;
 pub mod light_sources;
+pub(crate) mod limpet; // Tiberian Sun limpets (Firestorm 2.0 Fire_At 0x006301A0)
 pub(crate) mod locomotor_lift; // the Magnetron's IsLocomotor= lift (ImbueLocomotor 0x00710000)
 pub mod multiplayer_checksum;
 pub mod native_identity;
 pub(crate) mod object_fall;
+#[cfg(test)] // shared by test groups
+pub(crate) mod perf_probe;
 pub(crate) mod powered_by; // Ares PoweredBy= power sources (PoweredUnitClass 1006A6F0)
 pub(crate) mod powered_unit; // Robot Tanks offline without a PowersUnit= building (Deactivate 0x0070FC90)
 pub(crate) mod radar_jammer; // Ares RadarJamRadius= jammers (JammerClass 10068500)
@@ -134,6 +136,7 @@ pub mod world; // Simulation orchestrator, command dispatch, spawn, hash
 
 // --- Mission scheduler substrate + radio contact RPC vocabulary ---
 pub mod mission; // MissionType, MissionTimer, MissionControl (INI table)
+pub(crate) mod ra2_all02_diagnostic; // -ra2-only ALL02S owner/count trace -> logs/ra2.log
 pub mod radio; // RadioMessage / RadioResponse / RadioPayload
 
 // --- Movement: ground pathing, speed ramping, cell transitions,
@@ -231,6 +234,8 @@ pub mod houses;
 // --- Trigger runtime (map trigger evaluation during gameplay) ---
 pub mod team_script_vm;
 pub mod trigger_runtime;
+// Wasm extension modules: the module phase and the vera:sim host (RFC 0001).
+pub mod ext_modules;
 
 // --- AI, replay, selection, debug ---
 pub(crate) mod ai_build_need;
@@ -238,6 +243,8 @@ pub mod ai_buildable;
 pub(crate) mod ai_team_creation;
 pub(crate) mod ai_unit_choice;
 pub(crate) mod naval_base_placement;
+/// VERA's own computer player: the tactics above the native build queue.
+pub(crate) mod vera_ai;
 pub mod replay;
 #[cfg(all(test, tests_sim_p_s))]
 mod replay_determinism_tests;

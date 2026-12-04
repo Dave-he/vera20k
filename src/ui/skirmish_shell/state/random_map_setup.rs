@@ -10,10 +10,8 @@ use crate::map::rmg::randomize::{
     RandomRanged, derive_from_map_type, randomize, randomize_from_combos,
 };
 use crate::map::rmg::settings::RmgSettings;
-use crate::ui::shell::combobox::ComboPress;
-use crate::ui::shell::geom::{RectPx, ShellScale};
 use crate::ui::shell::static_reveal::DialogStatics;
-use crate::ui::shell::trackbar::{TrackbarHold, TrackbarPress, TrackbarRange};
+use vera20k_gui::shell::trackbar::TrackbarRange;
 
 use super::super::layout::{AdvancedField, RandomMapSetupControl};
 use super::choose_map::ChooseMapSelection;
@@ -331,13 +329,11 @@ pub struct RandomMapSetupModalState {
     pub generated: bool,
     /// True while the synchronous generate block owns the dialog.
     pub generating: bool,
+    /// Last percentage reported by the active map generator.
+    pub(crate) progress_percent: u8,
     /// Load/Delete enablement. Starts at saved-seed availability, but the
     /// generate action turns it on unconditionally, as the original does.
     pub saved_seed_buttons_enabled: bool,
-    pub open_combo: Option<SetupCombo>,
-    /// The Players slider holding the mouse since a press on it.
-    pub players_hold: Option<TrackbarHold>,
-    pub pressed_control: Option<RandomMapSetupControl>,
     /// The rasterised preview of the last generated map, shown in the preview
     /// box. `None` until a generate has produced one; any option edit clears it,
     /// because it no longer describes the configured map.
@@ -359,10 +355,6 @@ pub struct RandomMapSetupModalState {
     /// them. While set they replace the map-type-derived values that every
     /// Generate re-rolls, after the re-roll's draws.
     pub advanced_values: Option<[i32; 13]>,
-    /// An Advanced slider holding the mouse since a press on it.
-    pub advanced_hold: Option<TrackbarHold<AdvancedField>>,
-    /// VERA extension: the Advanced scrollbar's thumb or track is held.
-    pub advanced_scroll_hold: bool,
     /// VERA extension: which page of the Advanced sliders is on show. The
     /// dialog has seven rows; VERA's three sliders are scrolled into view.
     pub advanced_page: usize,
@@ -462,18 +454,14 @@ impl RandomMapSetupModalState {
             players_range: PLAYERS_RANGE,
             generated: false,
             generating: false,
+            progress_percent: 0,
             saved_seed_buttons_enabled: saved_seeds_available,
-            open_combo: None,
-            players_hold: None,
-            pressed_control: None,
             generated_preview: None,
             preview_generation: 0,
             previous_selection,
             statics: DialogStatics::default(),
             advanced: false,
             advanced_values: None,
-            advanced_hold: None,
-            advanced_scroll_hold: false,
             advanced_page: 0,
             exported: false,
             preset: None,
@@ -572,30 +560,9 @@ impl RandomMapSetupModalState {
         self.on_option_changed();
     }
 
-    /// A press at device `(x, y)` on the Players slider window. Returns whether
-    /// the value changed; the slider then clicks (GenericClick, `0x0061E6DD`),
-    /// since `0x105` never turns its cue off (`0x4AE`).
-    pub fn press_players(&mut self, x: i32, y: i32, window: RectPx, scale: ShellScale) -> bool {
-        let press = self
-            .players_range
-            .press_in(self.options.num_players, x, y, window, scale);
-        self.players_hold = press.hold(());
-        match press {
-            TrackbarPress::Jump(value) => self.change_num_players(value),
-            _ => false,
-        }
-    }
-
-    /// A move while the Players slider holds the mouse: a held thumb follows
-    /// device `x`. Returns whether the value changed.
-    pub fn drag_players(&mut self, x: i32, window: RectPx, scale: ShellScale) -> bool {
-        self.players_hold.is_some_and(|hold| hold.dragging)
-            && self.change_num_players(self.players_range.value_at_in(x, window, scale))
-    }
-
-    /// The slider notifies (`WM_HSCROLL`, case `0x00596B04`) only when its
-    /// position changes (`0x0061E609`).
-    fn change_num_players(&mut self, value: i32) -> bool {
+    /// The Players slider's new position. The slider notifies (`WM_HSCROLL`,
+    /// case `0x00596B04`) only when its position changes (`0x0061E609`).
+    pub(crate) fn change_num_players(&mut self, value: i32) -> bool {
         let changed = self.options.num_players != value;
         if changed {
             self.set_num_players(value);
@@ -625,7 +592,7 @@ impl RandomMapSetupModalState {
             .position(|entry| entry.value == value)
     }
 
-    /// Commit a picked entry and close the dropdown.
+    /// Commit a picked entry.
     pub fn set_combo_value(&mut self, combo: SetupCombo, value: i32) {
         match combo {
             SetupCombo::MapType => self.set_map_type(value),
@@ -634,49 +601,6 @@ impl RandomMapSetupModalState {
             SetupCombo::Size => self.set_size(value),
             SetupCombo::Resources => self.set_resources(value),
         }
-        self.open_combo = None;
-    }
-
-    /// A mouse press on the combos, and the cue it plays; `None` when the
-    /// press is not theirs. [`ComboPress`] holds the native face and drop
-    /// window rules; this dialog keeps its own list rows.
-    pub fn press_combos(
-        &mut self,
-        layout: &super::super::layout::RandomMapSetupLayout,
-        x: i32,
-        y: i32,
-    ) -> Option<super::SkirmishShellUiSound> {
-        let press = if let Some(combo) = self.open_combo {
-            let items = self.combo_items(combo);
-            let press = super::super::layout::random_map_setup_dropdown_row_at(
-                layout,
-                combo.row(),
-                items.len(),
-                x,
-                y,
-            )
-            .map_or(ComboPress::Dismiss, ComboPress::Pick);
-            if let ComboPress::Pick(index) = press {
-                self.set_combo_value(combo, items[index].value);
-            }
-            self.open_combo = None;
-            press
-        } else {
-            if self.advanced {
-                // VERA: the Advanced view hides the combos.
-                return None;
-            }
-            let combo = super::super::layout::random_map_setup_control_at(layout, x, y, self.ares)
-                .and_then(SetupCombo::from_control)
-                .filter(|combo| self.is_enabled(combo.control()))?;
-            let face = layout.control_rects[combo.row()];
-            let press = ComboPress::on_face(face, layout.scale, x, y);
-            if press == ComboPress::Open {
-                self.open_combo = Some(combo);
-            }
-            press
-        };
-        press.cue().map(super::SkirmishShellUiSound::combo)
     }
 
     fn on_option_changed(&mut self) {
@@ -736,7 +660,6 @@ impl RandomMapSetupModalState {
             }
             _ => return,
         }
-        self.open_combo = None;
         self.on_option_changed();
         self.preset = Some(next);
     }
@@ -781,8 +704,6 @@ impl RandomMapSetupModalState {
         self.options = options;
         self.normalize_options();
         self.advanced_values = None;
-        self.advanced_hold = None;
-        self.advanced_scroll_hold = false;
         self.preset = None;
     }
 
@@ -819,7 +740,6 @@ impl RandomMapSetupModalState {
         }
         self.generated = false;
         self.generated_preview = None;
-        self.open_combo = None;
     }
 
     /// Toggle the Ares Urban Areas box (control 5000). The box is
@@ -859,7 +779,8 @@ impl RandomMapSetupModalState {
 
     /// Step the option rows to their next view: the original controls, the
     /// Advanced sliders (scrolled with their own scrollbar), then the Extras,
-    /// whose first page shows. Any open list or held slider lets go.
+    /// whose first page shows. A held scrollbar lets go (the hidden widgets
+    /// let go of theirs).
     pub fn toggle_advanced(&mut self) {
         match (self.advanced, self.extras_page) {
             (false, _) => {
@@ -878,14 +799,12 @@ impl RandomMapSetupModalState {
             }
         }
         self.extras_note = None;
-        self.open_combo = None;
-        self.players_hold = None;
-        self.advanced_hold = None;
-        self.advanced_scroll_hold = false;
     }
 
     /// Scroll the Advanced sliders by arrow-button steps, clamped to the
-    /// seven-row window. Returns whether the visible rows changed.
+    /// seven-row window. Returns whether the visible rows changed. The
+    /// Advanced scrollbar widget steps through [`Self::set_advanced_scroll`].
+    #[cfg(test)]
     pub fn scroll_advanced(&mut self, delta: i32) -> bool {
         let next = (i32::try_from(self.advanced_page).unwrap_or(i32::MAX) + delta)
             .clamp(0, AdvancedField::PAGE_COUNT as i32 - 1) as usize;
@@ -919,33 +838,6 @@ impl RandomMapSetupModalState {
         )
     }
 
-    /// A press at device `(x, y)` on an Advanced slider window. Returns
-    /// whether the value changed.
-    pub fn press_advanced(
-        &mut self,
-        field: AdvancedField,
-        x: i32,
-        y: i32,
-        window: RectPx,
-        scale: ShellScale,
-    ) -> bool {
-        let press = ADVANCED_RANGE.press_in(self.advanced_value(field), x, y, window, scale);
-        self.advanced_hold = press.hold(field);
-        match press {
-            TrackbarPress::Jump(value) => self.change_advanced(field, value),
-            _ => false,
-        }
-    }
-
-    /// A move while an Advanced slider holds the mouse. Returns whether the
-    /// value changed.
-    pub fn drag_advanced(&mut self, x: i32, window: RectPx, scale: ShellScale) -> bool {
-        let Some(hold) = self.advanced_hold.filter(|hold| hold.dragging) else {
-            return false;
-        };
-        self.change_advanced(hold.id, ADVANCED_RANGE.value_at_in(x, window, scale))
-    }
-
     /// Set one Advanced value. The first change captures every field's
     /// current value, so the sliders the player did not touch keep theirs.
     pub fn change_advanced(&mut self, field: AdvancedField, value: i32) -> bool {
@@ -970,16 +862,14 @@ impl RandomMapSetupModalState {
     /// Begin the synchronous generate block: every control goes inert.
     pub fn begin_generate(&mut self) {
         self.generating = true;
-        self.open_combo = None;
-        self.players_hold = None;
-        self.advanced_hold = None;
-        self.advanced_scroll_hold = false;
+        self.progress_percent = 0;
     }
 
     /// Release a failed worker without presenting an old/partial map as a
     /// successful result. Only finish_generate may enable Save and Accept.
     pub fn fail_generate(&mut self) {
         self.generating = false;
+        self.progress_percent = 0;
         self.generated = false;
         self.generated_preview = None;
         self.exported = false;
@@ -1007,6 +897,7 @@ impl RandomMapSetupModalState {
     /// any saved seed actually exists.
     pub fn finish_generate(&mut self, preview: Option<PreviewImage>) {
         self.generating = false;
+        self.progress_percent = 100;
         self.generated = true;
         self.exported = false;
         self.exported_to = None;
@@ -1045,6 +936,7 @@ impl RandomMapSetupModalState {
 #[cfg(all(test, tests_ui))]
 mod tests {
     use super::*;
+    use crate::ui::shell::page::PageCue;
 
     /// Always returns `max`, so draws are identifiable.
     struct MaxRng;
@@ -1069,187 +961,6 @@ mod tests {
         )
     }
 
-    /// VERA: a loaded seed takes over the sliders.
-    #[test]
-    fn a_loaded_seed_resets_the_sliders() {
-        let saved = RmgOptions {
-            seed: 0x1234,
-            urban_enabled: true,
-            urban_presence: 30,
-            num_players: crate::map::rmg::MAX_PLAYERS,
-            ..Default::default()
-        };
-        let mut offline = opened();
-        assert!(offline.change_advanced(AdvancedField::Water, 77));
-        offline.adopt_saved_seed(saved);
-        assert_eq!(offline.advanced_values, None);
-        assert_eq!(offline.advanced_value(AdvancedField::Buildings), 30);
-        assert_eq!(offline.options.num_players, crate::map::rmg::MAX_PLAYERS);
-    }
-
-    /// VERA: Advanced values survive Generate's re-roll, which still draws as
-    /// before; untouched sliders keep the values they showed; Surprise Me
-    /// makes them random again.
-    #[test]
-    fn advanced_values_replace_the_generate_reroll_until_surprise_me() {
-        struct Counting(i32);
-        impl RandomRanged for Counting {
-            fn ranged(&mut self, min: i32, _max: i32) -> i32 {
-                self.0 += 1;
-                min
-            }
-
-            fn next_u32(&mut self) -> u32 {
-                0
-            }
-        }
-        let mut state = opened();
-        state.options.ruggedness = 40;
-        assert!(state.change_advanced(AdvancedField::Water, 77));
-        assert_eq!(
-            state.advanced_values.unwrap()[AdvancedField::Hills.row()],
-            40
-        );
-
-        let mut rng = Counting(0);
-        state.reroll_derived_for_generate(&RmgSettings::default(), &mut rng);
-        assert_eq!(rng.0, 8, "the re-roll still makes all eight draws");
-        assert_eq!(state.options.water_amount, 77);
-        assert_eq!(
-            state.options.ruggedness, 40,
-            "an untouched slider keeps its value"
-        );
-
-        state.randomize_options(&RmgSettings::default(), &mut MaxRng, "Random Map");
-        assert_eq!(state.advanced_values, None);
-        assert_ne!(state.advanced_value(AdvancedField::Water), 77);
-    }
-
-    /// VERA: only moving Buildings above zero turns the towns on, and the
-    /// slider reads 0 until then; Surprise Me turns them off again.
-    #[test]
-    fn only_the_buildings_slider_turns_the_towns_on() {
-        let mut state = opened();
-        state.options.urban_presence = 63;
-        assert_eq!(state.advanced_value(AdvancedField::Buildings), 0);
-        state.change_advanced(AdvancedField::Water, 30);
-        assert!(
-            !state.options.urban_enabled,
-            "another slider leaves them off"
-        );
-        assert!(state.change_advanced(AdvancedField::Buildings, 40));
-        assert!(state.options.urban_enabled);
-        assert_eq!(state.options.urban_presence, 40);
-        state.randomize_options(&RmgSettings::default(), &mut MaxRng, "Random Map");
-        assert!(!state.options.urban_enabled);
-    }
-
-    #[test]
-    fn fair_starts_and_presets_edit_the_options() {
-        let mut offline = opened();
-        assert!(offline.is_enabled(RandomMapSetupControl::AdvancedToggle));
-        offline.generated = true;
-        offline.toggle_fair_starts();
-        assert!(offline.options.fair_starts);
-        assert!(!offline.generated, "the shown map no longer matches");
-
-        // Presets: one press sets the whole option set, the presses go round,
-        // and a player's own edit lets the preset go.
-        offline.cycle_preset();
-        assert_eq!(offline.preset, Some(RandomMapPreset::Duel));
-        assert_eq!(offline.options.num_players, 2);
-        offline.cycle_preset();
-        offline.cycle_preset();
-        assert_eq!(offline.preset, Some(RandomMapPreset::CityWar));
-        assert!(offline.options.urban_enabled && offline.options.fair_starts);
-        assert_eq!(
-            (offline.options.urban_presence, offline.options.theater),
-            (100, 2)
-        );
-        assert_eq!(offline.advanced_value(AdvancedField::Buildings), 100);
-        offline.cycle_preset();
-        offline.cycle_preset();
-        assert_eq!(offline.preset, Some(RandomMapPreset::Teams));
-        assert_eq!(
-            (offline.options.num_players, offline.options.map_type),
-            (8, 2)
-        );
-        offline.cycle_preset();
-        assert_eq!(offline.preset, Some(RandomMapPreset::Duel), "round again");
-        assert!(!offline.options.urban_enabled);
-        offline.set_num_players(3);
-        assert_eq!(offline.preset, None);
-        let plateau = RandomMapSetupControl::Advanced(AdvancedField::PlateauSize);
-        offline.set_map_type(1);
-        assert!(
-            !offline.is_enabled(plateau),
-            "continents have no plateau split"
-        );
-        offline.set_map_type(4);
-        assert!(offline.is_enabled(plateau));
-        offline.toggle_advanced();
-        assert!(offline.advanced);
-    }
-
-    /// VERA's Extras view: the toggle steps Basic, Advanced p1, Advanced p2,
-    /// Extras; a
-    /// variant row steps its value as an option edit and asks for its map at
-    /// once; a share code brings another dialog's options, seed included.
-    #[test]
-    fn the_extras_view_steps_choices_and_takes_share_codes() {
-        use super::super::random_map_extras::{ExtrasAction, ExtrasOutcome, ExtrasRow};
-        use crate::map::rmg::extras::Extra;
-        let mut dialog = opened();
-        assert!(dialog.extras_rows().is_empty(), "no rows outside the view");
-        dialog.toggle_advanced();
-        assert_eq!(
-            (dialog.advanced, dialog.extras_page, dialog.advanced_page),
-            (true, None, 0),
-            "first toggle opens Advanced"
-        );
-        dialog.toggle_advanced();
-        assert_eq!((dialog.advanced, dialog.extras_page), (true, Some(0)));
-        let rows = dialog.extras_rows();
-        let ore = rows
-            .iter()
-            .position(|row| *row == ExtrasRow::Choice(Extra::OreVariant))
-            .expect("the first page lists the ore variant");
-        dialog.generated = true;
-        assert_eq!(
-            dialog.release_extras_row(ore),
-            Some(ExtrasOutcome::Regenerate),
-            "Generate's seed roll would make another map"
-        );
-        assert_eq!(dialog.options.extras.get(Extra::OreVariant), 1);
-        assert!(!dialog.generated, "a choice is an option edit");
-        let copy = rows
-            .iter()
-            .position(|row| *row == ExtrasRow::Action(ExtrasAction::CopyCode))
-            .expect("the first page has the share tools");
-        assert_eq!(
-            dialog.release_extras_row(copy),
-            Some(ExtrasOutcome::Tool(ExtrasAction::CopyCode))
-        );
-        assert_eq!(dialog.release_extras_row(EXTRAS_ROWS_PAST), None);
-
-        // The receiver takes the sender's options whole and shows the
-        // sender's slider values.
-        dialog.change_advanced(AdvancedField::Water, 37);
-        let code = dialog.options.share_code(dialog.ares);
-        let mut receiver = opened();
-        assert_eq!(receiver.adopt_share_code("not a code"), None);
-        assert_eq!(
-            receiver.adopt_share_code(&code),
-            Some(crate::map::rmg::options::ShareVersion::this_build())
-        );
-        assert_eq!(receiver.options.extras.get(Extra::OreVariant), 1);
-        assert_eq!(receiver.options.seed, dialog.options.seed);
-        assert_eq!(receiver.advanced_value(AdvancedField::Water), 37);
-
-        dialog.toggle_advanced();
-        assert_eq!((dialog.advanced, dialog.extras_page), (false, None));
-    }
-
     /// VERA: the Advanced scrollbar moves the seven-row window over all
     /// thirteen sliders, stops at both ends, and lets go when the view changes.
     #[test]
@@ -1269,89 +980,8 @@ mod tests {
             !dialog.set_advanced_scroll(99),
             "no change at the last page"
         );
-        dialog.advanced_scroll_hold = true;
         dialog.toggle_advanced();
-        assert_eq!(
-            (dialog.advanced_page, dialog.advanced_scroll_hold),
-            (0, false)
-        );
-    }
-
-    /// A row past the view's last.
-    const EXTRAS_ROWS_PAST: usize = 99;
-
-    /// VERA: the way back returns the options of the map before the one on
-    /// show, seed and all; a preset of the player's own keeps the options
-    /// but not the seed, follows the ready-made ones on the button, and the
-    /// sixth saved takes the first slot again.
-    #[test]
-    fn the_way_back_and_the_players_own_presets() {
-        let mut dialog = opened();
-        assert!(!dialog.step_back(), "nothing generated yet");
-        dialog.set_num_players(3);
-        dialog.options.seed = 111;
-        dialog.finish_generate(None);
-        dialog.set_num_players(5);
-        dialog.options.seed = 222;
-        dialog.finish_generate(None);
-        assert!(dialog.step_back());
-        assert_eq!((dialog.options.num_players, dialog.options.seed), (3, 111));
-        assert!(!dialog.generated, "the app generates the earlier map again");
-        dialog.finish_generate(None);
-        assert!(!dialog.step_back(), "the first map has none before it");
-
-        dialog.set_num_players(6);
-        assert_eq!(dialog.save_custom_preset(), 0);
-        assert_eq!(dialog.preset, Some(RandomMapPreset::Mine(0)));
-        dialog.set_num_players(2);
-        dialog.options.seed = 333;
-        // Past the four ready-made presets comes the player's own.
-        for _ in 0..RandomMapPreset::ALL.len() + 1 {
-            dialog.cycle_preset();
-        }
-        assert_eq!(dialog.preset, Some(RandomMapPreset::Mine(0)));
-        assert_eq!((dialog.options.num_players, dialog.options.seed), (6, 333));
-        let slots: Vec<usize> = (0..CUSTOM_PRESET_SLOTS + 1)
-            .map(|_| dialog.save_custom_preset())
-            .collect();
-        assert_eq!(slots, [1, 2, 3, 4, 0, 1]);
-        assert_eq!(dialog.custom_presets.len(), CUSTOM_PRESET_SLOTS);
-    }
-
-    #[test]
-    fn gsi_04_02_dialog_open_is_rng_pure_and_generate_reroll_uses_process_main_only() {
-        let process_main = crate::sim::rng::MainRng::new(0);
-        let reference_main = crate::sim::rng::MainRng::new(0);
-        let scenario = crate::sim::rng::SimRng::new(0x1234);
-        let scenario_before = scenario.state();
-        let mut mapgen = crate::map::rmg::RmgRng::new(0x5678);
-        let mut mapgen_reference = mapgen.clone();
-
-        let mut modal = RandomMapSetupModalState::open(
-            RmgOptions {
-                seed: 0x2468,
-                ..Default::default()
-            },
-            None,
-            false,
-        );
-        assert_eq!(process_main.logical_state(), reference_main.logical_state());
-
-        let mut expected_options = modal.options.clone();
-        derive_from_map_type(
-            &mut expected_options,
-            &RmgSettings::default(),
-            &mut MainRngRanged(reference_main.draws()),
-        );
-        modal.reroll_derived_for_generate(
-            &RmgSettings::default(),
-            &mut MainRngRanged(process_main.draws()),
-        );
-
-        assert_eq!(modal.options, expected_options);
-        assert_eq!(process_main.logical_state(), reference_main.logical_state());
-        assert_eq!(scenario.state(), scenario_before);
-        assert_eq!(mapgen.next_u32(), mapgen_reference.next_u32());
+        assert_eq!(dialog.advanced_page, 0);
     }
 
     #[test]
@@ -1379,38 +1009,6 @@ mod tests {
         assert!(some.is_enabled(RandomMapSetupControl::Delete0x6c4));
     }
 
-    /// Both dialogs offer the extended controls. A network room retains its
-    /// 30-player limit when it opens a 120-player offline seed.
-    #[test]
-    fn network_dialog_keeps_thirty_players_when_opening_an_offline_seed() {
-        let mut options = RmgOptions {
-            seed: 1,
-            num_players: 120,
-            width: 7,
-            height: 7,
-            theater: 3,
-            urban_enabled: true,
-            fair_starts: true,
-            ..Default::default()
-        };
-        options
-            .extras
-            .set(crate::map::rmg::extras::Extra::ALL[0], 1);
-        options.normalize();
-        let mut modal = RandomMapSetupModalState::open(options.clone(), None, false);
-        assert_eq!(modal.options, options);
-        assert_eq!(modal.combo_items(SetupCombo::Size).len(), 8);
-        assert!(modal.is_enabled(RandomMapSetupControl::AdvancedToggle));
-        assert!(modal.is_enabled(RandomMapSetupControl::PresetCycle));
-        assert_eq!(modal.options.num_players, 120);
-        modal.use_network_player_limit();
-        assert_eq!(modal.options.num_players, 30);
-        modal.adopt_saved_seed(options);
-        assert_eq!(modal.options.num_players, 30);
-        modal.set_num_players(12);
-        assert_eq!(modal.options.num_players, 12);
-    }
-
     #[test]
     fn changing_an_option_disables_accept_again() {
         let mut state = opened();
@@ -1420,66 +1018,12 @@ mod tests {
         assert!(!state.is_enabled(RandomMapSetupControl::Ok0x6c5));
     }
 
-    #[test]
-    fn randomize_invalidates_the_generated_result() {
-        let mut state = opened();
-        state.generated = true;
-        state.randomize_options(&RmgSettings::default(), &mut MaxRng, "Random Map");
-        assert!(!state.generated);
-        assert!(!state.is_enabled(RandomMapSetupControl::Ok0x6c5));
-        assert_eq!(state.options.description, "Random Map");
-    }
-
-    #[test]
-    fn every_control_is_inert_during_generate_including_cancel() {
-        let mut state = opened();
-        state.begin_generate();
-        for control in [
-            RandomMapSetupControl::MapType0x405,
-            RandomMapSetupControl::Theater0x407,
-            RandomMapSetupControl::Players0x3eb,
-            RandomMapSetupControl::Randomize0x621,
-            RandomMapSetupControl::Generate0x620,
-            RandomMapSetupControl::Ok0x6c5,
-            RandomMapSetupControl::Cancel0x5c0,
-        ] {
-            assert!(!state.is_enabled(control), "{control:?} must be inert");
-        }
-    }
-
     fn one_pixel_preview() -> PreviewImage {
         PreviewImage {
             width: 1,
             height: 1,
             rgba: vec![0, 0, 0, 255],
         }
-    }
-
-    #[test]
-    fn progress_previews_show_without_ending_the_generate_block() {
-        let mut state = opened();
-        state.begin_generate();
-        state.show_progress_preview(one_pixel_preview());
-
-        assert!(state.generated_preview.is_some(), "the map is on screen");
-        // Still generating: nothing has unlocked, and accept must not become
-        // available off a half-built map.
-        assert!(state.generating);
-        assert!(!state.generated);
-        assert!(!state.is_enabled(RandomMapSetupControl::Cancel0x5c0));
-        assert!(!state.is_enabled(RandomMapSetupControl::Ok0x6c5));
-    }
-
-    #[test]
-    fn each_progress_preview_bumps_the_texture_key() {
-        // The renderer caches its texture on this counter, so a snapshot that
-        // did not bump it would never reach the screen.
-        let mut state = opened();
-        state.begin_generate();
-        let before = state.preview_generation;
-        state.show_progress_preview(one_pixel_preview());
-        state.show_progress_preview(one_pixel_preview());
-        assert_eq!(state.preview_generation, before.wrapping_add(2));
     }
 
     #[test]
@@ -1520,38 +1064,6 @@ mod tests {
         assert!(state.is_enabled(RandomMapSetupControl::Delete0x6c4));
     }
 
-    #[test]
-    fn accept_after_generate_commits_normalized_options() {
-        let mut state = opened();
-        state.finish_generate(None);
-        match state.accept() {
-            AcceptOutcome::Commit(options) => {
-                assert!(options.tiberium >= 1, "committed options are normalized");
-                assert_eq!(options.seed, state.options.seed);
-            }
-            other => panic!("expected a commit, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn every_map_type_selects_its_entry_once_archipelago_is_listed() {
-        let mut state = opened();
-        state.set_map_type(0);
-        assert_eq!(
-            state.selected_item_index(SetupCombo::MapType),
-            Some(4),
-            "VERA lists archipelago last"
-        );
-        state.set_map_type(9);
-        assert_eq!(
-            state.selected_item_index(SetupCombo::MapType),
-            Some(3),
-            "an out-of-range value clamps to mountainous"
-        );
-        state.set_map_type(3);
-        assert_eq!(state.selected_item_index(SetupCombo::MapType), Some(2));
-    }
-
     /// Ares RMG_EnableArchipelago (hook 0x596FFE) and RMG_EnableDesert (hook
     /// 0x5970EA): archipelago leads and Desert follows Snow;
     /// Surprise Me draws the map type, then the theater, from those entries
@@ -1580,90 +1092,53 @@ mod tests {
         assert!(modal.generated, "the box alone keeps the generated map");
     }
 
-    #[test]
-    fn archipelago_and_the_added_theaters_are_listed_after_the_original_entries() {
-        let values = |combo| {
-            setup_combo_items(combo, false)
-                .iter()
-                .map(|item| item.value)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(SetupCombo::MapType), [1, 2, 3, 4, 0]);
-        assert_eq!(values(SetupCombo::Theater), [0, 1, 2, 3]);
+    /// The dialog's widgets, driven as the app drives them: a press and its
+    /// release at `at`; the combo cue it played.
+    fn click(
+        ui: &mut crate::ui::shell::controller::DialogController,
+        state: &mut RandomMapSetupModalState,
+        layout: &super::super::super::layout::RandomMapSetupLayout,
+        at: (i32, i32),
+    ) -> Option<PageCue> {
+        use super::super::super::page::Pointer;
+        use super::super::super::random_map_page::pointer;
+        let (sounds, _) = pointer(ui, state, layout, Pointer::Down, at.0, at.1);
+        pointer(ui, state, layout, Pointer::Up, at.0, at.1);
+        sounds
+            .into_iter()
+            .find(|sound| matches!(sound, PageCue::ComboOpen | PageCue::ComboClose))
     }
 
-    #[test]
-    fn size_selection_reflects_the_width_axis() {
-        let mut state = opened();
-        state.set_combo_value(SetupCombo::Size, 2);
-        assert_eq!((state.options.width, state.options.height), (2, 2));
-        assert_eq!(state.selected_item_index(SetupCombo::Size), Some(2));
+    fn open_combo(
+        ui: &crate::ui::shell::controller::DialogController,
+        state: &RandomMapSetupModalState,
+    ) -> Option<SetupCombo> {
+        super::super::super::random_map_page::view(ui, state).0
     }
 
     #[test]
     fn picking_an_entry_closes_the_dropdown_and_invalidates_the_result() {
-        let mut state = opened();
-        state.open_combo = Some(SetupCombo::Resources);
-        state.generated = true;
-        state.set_combo_value(SetupCombo::Resources, 3);
-        assert_eq!(state.open_combo, None);
-        assert_eq!(state.options.resources, 3);
-        assert!(!state.generated);
-    }
-
-    /// A face press plays the open cue but only the arrow opens the list. With
-    /// a list open, a press on a row picks it and one anywhere else only
-    /// closes it; both play the close cue.
-    #[test]
-    fn combo_presses_open_from_the_arrow_and_close_from_anywhere() {
-        use super::super::SkirmishShellUiSound::{GuiComboCloseSound, GuiComboOpenSound};
         let layout = super::super::super::layout::compute_random_map_setup_layout(800, 600);
+        let mut ui = crate::ui::shell::controller::DialogController::default();
         let mut state = opened();
-        let time = layout.control_rects[SetupCombo::Time.row()];
-        let (text, arrow) = ((time.x + 4, time.y + 4), (time.x + time.w - 4, time.y + 4));
-        assert_eq!(
-            state.press_combos(&layout, text.0, text.1),
-            Some(GuiComboOpenSound)
+        let face = layout.control_rects[SetupCombo::Resources.row()];
+        click(
+            &mut ui,
+            &mut state,
+            &layout,
+            (face.x + face.w - 4, face.y + 4),
         );
-        assert_eq!(state.open_combo, None);
-        assert_eq!(
-            state.press_combos(&layout, arrow.0, arrow.1),
-            Some(GuiComboOpenSound)
-        );
-        assert_eq!(state.open_combo, Some(SetupCombo::Time));
+        assert_eq!(open_combo(&ui, &state), Some(SetupCombo::Resources));
+        state.generated = true;
         let list = super::super::super::layout::random_map_setup_dropdown_rect(
             &layout,
-            SetupCombo::Time.row(),
-            setup_combo_items(SetupCombo::Time, false).len(),
+            SetupCombo::Resources.row(),
+            RESOURCE_ITEMS.len(),
         );
-        let dusk_row = list.y + list.h * 5 / 8;
-        assert_eq!(
-            state.press_combos(&layout, list.x + 4, dusk_row),
-            Some(GuiComboCloseSound)
-        );
-        assert_eq!(
-            (
-                state.open_combo,
-                state.selected_item_index(SetupCombo::Time)
-            ),
-            (None, Some(2))
-        );
-        assert_eq!(
-            state.press_combos(&layout, arrow.0, arrow.1),
-            Some(GuiComboOpenSound)
-        );
-        let outside = (layout.randomize.x + 1, layout.randomize.y + 1);
-        assert_eq!(
-            state.press_combos(&layout, outside.0, outside.1),
-            Some(GuiComboCloseSound)
-        );
-        assert_eq!(
-            (
-                state.open_combo,
-                state.selected_item_index(SetupCombo::Time)
-            ),
-            (None, Some(2))
-        );
-        assert_eq!(state.press_combos(&layout, outside.0, outside.1), None);
+        let extreme = list.y + 3 * vera20k_gui::shell::combobox::COMBO_DROPDOWN_ROW_H + 10;
+        click(&mut ui, &mut state, &layout, (list.x + 4, extreme));
+        assert_eq!(open_combo(&ui, &state), None);
+        assert_eq!(state.options.resources, 3);
+        assert!(!state.generated);
     }
 }

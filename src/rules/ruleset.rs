@@ -229,6 +229,17 @@ impl HouseCostFactors {
         ))
     }
 
+    /// [`Self::adjust`] without the FactoryPlant product. NPATCH (#2960)
+    /// keeps a country's `Cost*Mult` on organic units while the industrial
+    /// plant no longer discounts them.
+    pub(crate) fn country_adjust(&self, cost: i32, slot: usize) -> i32 {
+        use crate::util::native_x87::MaskedX87Chop53 as X87;
+        X87::ftol_i32_low_masked(X87::mul(
+            X87::load_i32(cost),
+            X87::load_f32(self.country[slot]),
+        ))
+    }
+
     /// Ares `HouseClass_GetCostMult` (`10041780`, hook `0x0050BEB0`,
     /// resuming at its `ret 4` `0x0050BF1E`), the FactoryPlant factor every
     /// caller stores as a float: `1 - (1 - product) * FactoryPlant.Multiplier`,
@@ -819,6 +830,11 @@ pub struct RuleSet {
     country_ids: Vec<String>,
     /// Uppercase country identity -> source-order index; only looked up.
     country_indices: LookupMap<String, CountryIdx>,
+    /// Uppercase `Name=` alias or identity -> the first Country in source
+    /// order that carries it, as `HouseTypeClass__FindIndexOfName @
+    /// 0x005117D0`'s scan finds it ([`Self::country_index_of_name`]). Built
+    /// with `countries` and `country_ids`, its sources; only looked up.
+    country_name_indices: LookupMap<String, CountryIdx>,
     /// Side identities in native `[Sides]` registration order, including
     /// sides allocated later by a per-country `Side=` override.
     side_ids: Vec<String>,
@@ -827,9 +843,14 @@ pub struct RuleSet {
     /// Empty for every rules set without that section — which is all retail
     /// data — and an empty catalog is what keeps the feature entirely inert.
     personalities: crate::rules::personality::PersonalityCatalog,
+    /// Optional tactical layer from `[VeraAI] Enabled=`.
+    vera_ai_policy: crate::rules::vera_ai::VeraAiPolicy,
     /// `[CommanderFeedback]`: the talking-head layer's own switches, next to
     /// the personalities they govern.
     commander_feedback: crate::rules::personality::CommanderFeedbackRules,
+    /// VERA AI's built-in values, which a computer house that plays VERA AI
+    /// reads in place of the match's ([docs/en/vera-ai.md]).
+    vera_ai: crate::rules::vera_ai::VeraAiRules,
     /// `[EndGameScreens]`: per-country score-page music and backgrounds.
     ///
     /// Empty for every rules set without that section — which is all retail
@@ -880,6 +901,11 @@ pub struct RuleSet {
     /// house-color producer (loading-bar backing, lobby swatch, map `Color=`,
     /// skirmish slot priority).
     pub color_schemes: Vec<crate::rules::color_scheme::ColorSchemeEntry>,
+    /// The warm colours enemies draw in under VERA's team-colour view
+    /// (Alt+T), team A first, taken from the colours a lobby already offers
+    /// ([`crate::rules::team_colors`]). Empty when the rules list no warm
+    /// colour, which leaves every enemy on the relation view's red.
+    pub enemy_team_palette: crate::rules::team_colors::EnemyTeamPalette,
     /// Per-`[Colors]`-entry team-color ramps (palette indices 16..31), built once
     /// from `color_schemes`. Indexed by `HouseColorIndex` (= `[Colors]` entry
     /// index). Consumed by unit/building atlas bake, the voxel GPU ramp texture,
@@ -944,6 +970,13 @@ pub struct RuleSet {
     pub allied_base_defense_counts: Vec<i32>,
     pub soviet_base_defense_counts: Vec<i32>,
     pub third_base_defense_counts: Vec<i32>,
+    /// Original-RA2 `[AI] TiberiumNearScan=` (cell radius to scan for ore in a
+    /// single patch, game.exe RulesClass+0x13E0). Absent in YR; default 0
+    /// matches the native constructor. Consumed when the RA2 profile is active.
+    pub tiberium_near_scan: i32,
+    /// Original-RA2 `[AI] TiberiumFarScan=` (cell radius to find a new ore
+    /// patch, game.exe RulesClass+0x13E4). Absent in YR; default 0.
+    pub tiberium_far_scan: i32,
     /// Signed `[General] AINavalYardAdjacency=` in cells. Native constructor
     /// default is 20 and the consumer shifts it left by eight without clamping.
     pub ai_naval_yard_adjacency: i32,
@@ -970,12 +1003,38 @@ pub struct RuleSet {
     /// Whether Ares plays in this game, decided once from its Rules layers
     /// and `ares.mix` by `rules::ares_switch`. Read through [`Self::ares`].
     ares: bool,
+    /// VERA: the player's Ares setting Off is what keeps Ares from playing in
+    /// this game. Read through [`Self::ares_kept_off`].
+    ares_kept_off: bool,
     /// Whether Phobos plays in this game, decided once from its Rules
     /// projection by `rules::phobos_switch`. Read through [`Self::phobos`].
     phobos: bool,
+    /// Whether Kratos plays in this game, decided once from the reads its
+    /// processed rules and projection made by `rules::kratos_switch`. Read
+    /// through [`Self::kratos`].
+    kratos: bool,
+    /// Whether NPatch plays in this game, decided once from the reads its
+    /// processed rules and projection made by `rules::npatch_switch`. Read
+    /// through [`Self::npatch`]. Individual NPatch keys may turn this on so
+    /// their own feature runs.
+    npatch: bool,
+    /// Whether NPatch's bug-fix chains apply. They need the explicit
+    /// `[General] NPatch=yes` master switch: one feature key must not
+    /// silently turn every NPExt fix on. Read through [`Self::npatch_fixes`].
+    npatch_fixes: bool,
+    /// VERA: whether this game plays RA2 Mode (docs/en/ra2-mode.md), decided once
+    /// at load from the launch's choice (`util::ra2_launch`). Read through
+    /// [`Self::ra2`].
+    ra2: bool,
+    /// Whether VeraX plays in this game, decided once from its Rules layers
+    /// by `rules::verax_switch`. Read through [`Self::verax`].
+    verax: bool,
     /// Whether its Rules were read the Ares way (`ares_switch::ares_way`).
     /// Read through [`Self::reads_ares_way`].
     reads_ares_way: bool,
+    /// VERA's own switches, read from the `[VERA]` section of the rules.
+    /// Read through [`Self::vera_features`].
+    vera_features: crate::rules::vera_features::VeraFeatures,
     ares_global_controls: crate::rules::native_processing::AresGlobalControls,
     /// Presentation projection of the retained Ares `[MouseCursors]` list.
     ares_mouse_cursors: crate::rules::ares_mouse_cursor::MouseCursors,
@@ -1160,8 +1219,9 @@ pub struct RuleSet {
     /// Presentation keeps its separate body-frame projection.
     terrain_assets: crate::rules::terrain_asset_catalog::TerrainAssetCatalog,
     /// Every loaded ObjectType `AlphaImage=` SHP (`bind_alpha_images`). Not
-    /// in the fingerprint: it places and draws light glows, which no
-    /// gameplay reads.
+    /// in `simulation_config_hash`: it places and draws light glows. An Ares
+    /// particle system also picks its simulation by whether its held type's
+    /// loaded (`particles::ares_system`), which `file_inputs_hash` folds.
     alpha_images: crate::rules::alpha_image_assets::AlphaImageCatalog,
     /// Complete immutable per-object animation timing catalog. Gameplay reads
     /// this rules-owned resource directly; presentation cannot replace timing

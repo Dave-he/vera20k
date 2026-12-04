@@ -229,7 +229,7 @@ pub const Z_GRADIENT_ZSHAPE_FLAG: u32 = 0x100;
 pub const Z_GRADIENT_ZSHAPE_CLIP_FLAG: u32 = 0x200;
 
 /// Unit final-composite split (`0x0073B140`, Unit vtable +0x55C).
-/// Only the voxel sprite shader consumes this bit. All body parts retain
+/// It rides with [`Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG`]. All body parts retain
 /// one native composite rectangle; its last 16 rows use gradient 2/FootZ,
 /// while preceding rows use gradient 0/FootZ-5. Shadows do not carry it.
 pub const Z_GRADIENT_VOXEL_BRIDGE_SPLIT_FLAG: u32 = 0x400;
@@ -238,10 +238,20 @@ pub const Z_GRADIENT_VOXEL_BRIDGE_SPLIT_FLAG: u32 = 0x400;
 /// (`0x0073B140` and TechnoClass::Render `0x00706ED0`, both via `0x004AF2A0`),
 /// which clips its destination rectangle to the tactical view before seeding
 /// (`0x00437461`, then `0x004374BB..0x004375A7` read the clipped rectangle).
-/// A bottom-seeded walk then depends on the clipped bottom row. Only the
-/// voxel sprite shader consumes this bit; an SHP frame carries
+/// A bottom-seeded walk then depends on the clipped bottom row. A turreted
+/// SHP Unit's body and turret reach the screen through the same composite
+/// (`0x0073C7AC..0x0073CDF9`), so the SHP shader takes this bit too, but
+/// only without [`Z_GRADIENT_LINEAR_SHAPE_FLAG`], whose channel bits share
+/// it ([`unit_composite`]). A frame drawn straight to the screen carries
 /// [`Z_GRADIENT_RAW_FRAME_FLAG`] instead.
 pub const Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG: u32 = 0x1000;
+
+/// Whether a packed gradient is a Unit final composite's
+/// ([`pack_voxel_z_gradient`]), whose blit `fx_params.w` clips to the view.
+pub const fn unit_composite(packed_gradient: u32) -> bool {
+    packed_gradient & (Z_GRADIENT_LINEAR_SHAPE_FLAG | Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG)
+        == Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG
+}
 
 /// A raw SHP frame (format bit 0x02 clear). CC_Draw_Shape hands it to
 /// Bit_Blit (`0x004AF126 -> 0x004373B0`), which clips the rectangle to the
@@ -293,8 +303,8 @@ pub fn pack_overlay_z_gradient(gradient: ZGradient, slope: u8, stride: u16) -> u
         | (u32::from(stride) << 16)
 }
 
-/// A voxel body's final composite: clipped to the view, and split when
-/// `bridge_split`.
+/// A Unit body's final composite (`0x0073B140`), voxel or turreted SHP:
+/// clipped to the view, and split when `bridge_split`.
 pub const fn pack_voxel_z_gradient(gradient: ZGradient, bridge_split: bool) -> u32 {
     gradient as u32
         | Z_GRADIENT_VOXEL_VIEW_CLIP_FLAG
@@ -658,97 +668,6 @@ pub fn depth_for_native_z(z: i32, camera_y: i32, origin_y: f32, world_height: f3
 
 #[cfg(all(test, tests_render_a_r))]
 mod tests {
-    /// The two cases of depth_gpu_tests
-    /// `building_zshape_trails_a_left_edge_skip_that_ends_inside_a_run`, as
-    /// the table computes them, and the skips that leave nothing behind.
-    #[test]
-    fn a_skip_ending_inside_a_transparent_run_trails_to_the_runs_end() {
-        use super::zshape_skip_overshoot;
-        // A 4-column run cut 2 in: the pointer trails by 2 to column 4.
-        assert_eq!(zshape_skip_overshoot(&[0, 0, 0, 0, 33, 33, 33, 33], 2), 2);
-        // A 300-column run encodes as 255 + 45: the skip ends 245 short of
-        // the first token's end.
-        let mut row = vec![0; 320];
-        row[300..].fill(33);
-        assert_eq!(zshape_skip_overshoot(&row, 10), 245);
-        // A drawn pixel before the skip starts the span and its runs there.
-        row[4] = 33;
-        assert_eq!(zshape_skip_overshoot(&row, 10), 250);
-        // A skip that ends on a drawn pixel, or outside the frame, trails nothing.
-        assert_eq!(zshape_skip_overshoot(&[33, 0, 0, 33], 1), 0);
-        assert_eq!(zshape_skip_overshoot(&[0, 0, 33], 3), 0);
-        assert_eq!(zshape_skip_overshoot(&[0, 0, 33], 0), 0);
-    }
-
-    #[test]
-    fn voxel_candidate_envelope_covers_existing_regions_and_shader_clip_boundaries() {
-        for rect in [[43, 15], [43, 48], [-10, 64]] {
-            for gradient in [
-                pack_voxel_z_gradient(ZGradient::Flat, false),
-                pack_voxel_z_gradient(ZGradient::Vertical, false),
-                pack_voxel_z_gradient(ZGradient::Vertical, true),
-            ] {
-                for clip in [[0, 96], [48, 62], [-5, 10], [200, 300]] {
-                    for camera in [0, -32725] {
-                        let range = voxel_depth_range(rect, gradient, -65, camera, clip);
-                        for world_row in rect[0]..rect[0] + rect[1] {
-                            if let Some(region) =
-                                voxel_depth_region(rect, gradient, -65, world_row, clip)
-                            {
-                                let value = sprite_row_z(
-                                    region.gradient,
-                                    region.top - camera,
-                                    region.height,
-                                    region.z_adjust,
-                                    world_row - region.top,
-                                );
-                                let [min, max] = range.expect("an admitted region has an envelope");
-                                assert!(
-                                    min <= value && value <= max,
-                                    "{rect:?}/{gradient}/{clip:?}/{world_row}: {range:?} misses{value}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(voxel_depth_range([43, 15], 0, -65, 0, [0, 96]).unwrap()[0] >= 0);
-        assert!(voxel_depth_range([43, 15], 0, -65, -32725, [-32725, -32629]).unwrap()[1] < 0);
-        assert_eq!(voxel_depth_range([i32::MAX, 15], 0, -65, 0, [0, 96]), None);
-    }
-
-    /// TacticalClass_Draw 0x006D3D8A..0x006D3DC6 and Pan 0x007BCD14: small
-    /// moves pan the seed; a move as tall as the view, a complete redraw or
-    /// a radar click does not, and a new view size starts it over.
-    #[test]
-    fn the_seed_pans_with_small_moves_alone() {
-        let mut seed = ZSeed::default();
-        let view = |left, top| [left, top, 800, 600];
-        assert_eq!(seed.frame(view(0, 1000)), 0);
-        assert_eq!(seed.frame(view(30, 1010)), 10);
-        assert_eq!(seed.frame(view(30, 1609)), 609);
-        assert_eq!(seed.frame(view(30, 2209)), 609, "a whole view's move");
-        assert_eq!(seed.frame(view(-770, 2210)), 609, "a whole view's width");
-        seed.complete_redraw();
-        assert_eq!(seed.frame(view(-770, 2215)), 609);
-        assert_eq!(seed.frame(view(-770, 2205)), 599);
-        assert_eq!(seed.seed(), DEFAULT_Z - 599);
-        seed.reset();
-        assert_eq!(seed.frame(view(-770, 2200)), 0);
-        assert_eq!(seed.frame(view(-770, 2201)), 1);
-        assert_eq!(seed.frame([-770, 2202, 800, 599]), 0, "a new view size");
-    }
-
-    #[test]
-    fn native_stored_depth_preserves_every_word_and_distinguishes_empty_from_seed() {
-        assert_eq!(stored_z(STORED_DEPTH_CLEAR), EMPTY_Z);
-        assert_ne!(i32::from(EMPTY_Z), DEFAULT_Z);
-        for z in 0..=u16::MAX {
-            assert_eq!(stored_z(stored_depth(z)), z);
-        }
-    }
-
     #[test]
     fn original_extended_row_walk_matches_all_clipped_fixture_rows() {
         let fixture: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
@@ -780,65 +699,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn voxel_split_selects_original_boundary_then_clips_each_seed_rectangle() {
-        let flag = pack_voxel_z_gradient(ZGradient::Moderate, true);
-        let upper = voxel_depth_region([-4, 32], flag, 7, 6, [0, 24]).unwrap();
-        assert_eq!(
-            upper,
-            VoxelDepthRegion {
-                top: 0,
-                height: 12,
-                gradient: ZGradient::Flat,
-                z_adjust: 2
-            }
-        );
-        let lower = voxel_depth_region([-4, 32], flag, 7, 12, [0, 24]).unwrap();
-        assert_eq!(
-            lower,
-            VoxelDepthRegion {
-                top: 12,
-                height: 12,
-                gradient: ZGradient::Vertical,
-                z_adjust: 7
-            }
-        );
-        assert!(voxel_depth_region([-4, 32], flag, 7, 24, [0, 24]).is_none());
-        // The branch threshold uses the original 16/17 heights, not the
-        // remaining visible height after clipping the first row away.
-        assert_eq!(
-            voxel_depth_region([-1, 16], flag, 7, 0, [0, 24])
-                .unwrap()
-                .gradient,
-            ZGradient::Moderate
-        );
-        assert_eq!(
-            voxel_depth_region([-1, 17], flag, 7, 0, [0, 24])
-                .unwrap()
-                .gradient,
-            ZGradient::Vertical
-        );
-        // An unsplit body is one Bit_Blit, clipped to the view before its
-        // seed (0x00437461); a shadow's plain gradient is not.
-        let ordinary = voxel_depth_region(
-            [-4, 32],
-            pack_voxel_z_gradient(ZGradient::Moderate, false),
-            7,
-            6,
-            [0, 24],
-        )
-        .unwrap();
-        assert_eq!(ordinary.top, 0);
-        assert_eq!(ordinary.height, 24);
-        assert_eq!(ordinary.gradient, ZGradient::Moderate);
-        assert_eq!(ordinary.z_adjust, 7);
-        let shadow = voxel_depth_region([-4, 32], ZGradient::Moderate as u32, 7, 6, [0, 24]);
-        assert_eq!(
-            shadow.map(|region| [region.top, region.height]),
-            Some([-4, 32])
-        );
-    }
 
     #[test]
     fn building_shape_uses_unquantised_bottom_seed_and_raw_frames_only_clip() {

@@ -9,191 +9,164 @@ fn view(owner: InternedId, sw: &str, frames: i32, ready: bool) -> SuperTimerView
     SuperTimerView::for_test(owner, test_intern(sw), frames, false, 0, 0).with_ready_for_test(ready)
 }
 
-/// The one-way alliance test over `(asker, other)` pairs.
-fn allies(pairs: &[(InternedId, InternedId)]) -> impl Fn(InternedId, InternedId) -> bool + '_ {
-    move |asker, other| pairs.contains(&(asker, other))
+/// A house -> launch team lookup, as the caller builds from the launch session.
+fn teams(entries: Vec<(InternedId, Option<u8>)>) -> impl Fn(InternedId) -> Option<u8> {
+    move |house| {
+        entries
+            .iter()
+            .find(|(h, _)| *h == house)
+            .and_then(|(_, t)| *t)
+    }
 }
 
-/// Both directions of each pair.
-fn mutual(pairs: &[(InternedId, InternedId)]) -> Vec<(InternedId, InternedId)> {
-    pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect()
+/// The default player-count lookup for tests that do not exercise `(N)`.
+fn no_players(_team: Option<u8>) -> usize {
+    0
 }
 
 #[test]
 fn team_labels() {
-    assert_eq!(TeamKey::Named(0).label(), "A");
-    assert_eq!(TeamKey::Named(3).label(), "D");
-    assert_eq!(TeamKey::Named(25).label(), "Z");
-    assert_eq!(TeamKey::Named(26).label(), "T26");
-    assert_eq!(TeamKey::Unteamed.label(), "-");
+    assert_eq!(TeamKey::Named(0).label(0), "A");
+    assert_eq!(TeamKey::Named(3).label(0), "D");
+    assert_eq!(TeamKey::Named(14).label(0), "O");
+    assert_eq!(TeamKey::Named(25).label(0), "Z");
+    assert_eq!(TeamKey::Named(26).label(0), "T26");
+    assert_eq!(
+        TeamKey::Unteamed.label(7),
+        "(7)",
+        "no-team row shows player count"
+    );
+    assert_eq!(TeamKey::Unteamed.label(0), "(0)");
     assert!(
         TeamKey::Unteamed > TeamKey::Named(25),
         "unteamed rows sort last"
     );
 }
 
-/// a+b allied (team A), d+e allied (team B, they start later in house order),
-/// c alone ("-"). Each holds a nuke; ready counts and shortest pending
-/// countdowns aggregate per team. Team letters follow house registration order.
+/// The reported bug: two houses launched on team A, but a live-alliance
+/// inference split them into "-" and "D". Real launch teams keep them together.
 #[test]
-fn groups_by_alliance_and_aggregates_per_type() {
-    let [a, b, c, d, e] = [house(0), house(1), house(2), house(3), house(4)];
-    let houses = [a, b, c, d, e];
-    let links = mutual(&[(a, b), (d, e)]);
-    let views = vec![
-        view(a, "Nuke", 0, true),
-        view(b, "Nuke", 45, false), // 45 / 15 = 3s, shortest pending in team A
-        view(c, "Nuke", 600, false),
-        view(d, "Nuke", 0, true),
-        view(e, "Nuke", 0, true),
-        // Team A also has two Lightning Storm holders, one ready.
-        view(a, "LStorm", 0, true),
-        view(b, "LStorm", 90, false),
-    ];
+fn same_launch_team_stays_together_regardless_of_alliance() {
+    let [a, b] = [house(0), house(1)];
+    let houses = [a, b];
+    let links = teams(vec![(a, Some(0)), (b, Some(0))]);
+    let views = vec![view(a, "Nuke", 0, true), view(b, "Nuke", 30, false)];
 
-    let rows = grouped_super_rows(&houses, allies(&links), &views, None);
-    assert_eq!(rows.len(), 4, "team A: Nuke+LStorm, team B: Nuke, -: Nuke");
-
-    let nuke_a = rows
-        .iter()
-        .find(|r| r.team == TeamKey::Named(0) && r.sw_type == test_intern("Nuke"))
-        .unwrap();
-    assert_eq!((nuke_a.ready, nuke_a.total), (1, 2));
-    assert_eq!(nuke_a.nearest_seconds, 3);
-    assert_eq!(
-        nuke_a.representative, a,
-        "stable representative is the first house in the team"
-    );
-
-    let storm_a = rows
-        .iter()
-        .find(|r| r.team == TeamKey::Named(0) && r.sw_type == test_intern("LStorm"))
-        .unwrap();
-    assert_eq!((storm_a.ready, storm_a.total), (1, 2));
-    assert_eq!(storm_a.nearest_seconds, 6);
-
-    let nuke_b = rows.iter().find(|r| r.team == TeamKey::Named(1)).unwrap();
-    assert_eq!(
-        (nuke_b.ready, nuke_b.total),
-        (2, 2),
-        "d+e are the later team B"
-    );
-    assert_eq!(nuke_b.nearest_seconds, 0, "all ready -> 0:00");
-
-    let nuke_c = rows.iter().find(|r| r.team == TeamKey::Unteamed).unwrap();
-    assert_eq!(
-        (nuke_c.ready, nuke_c.total),
-        (0, 1),
-        "c alone is the - group"
-    );
-    assert_eq!(nuke_c.nearest_seconds, 40);
+    let rows = grouped_super_rows(&houses, links, &views, None, no_players);
+    assert_eq!(rows.len(), 1, "both houses are launch team A");
+    assert_eq!(rows[0].team, TeamKey::Named(0));
+    assert_eq!((rows[0].ready, rows[0].total), (1, 2));
+    assert_eq!(rows[0].nearest_seconds, 2);
 }
 
-/// Local is in a named team: its own Supers count into that team's tally.
+/// Every unteamed house shares the single "-" bucket, counted together.
 #[test]
-fn local_in_named_team_counts_its_own_supers() {
+fn unteamed_houses_share_one_bucket() {
     let [a, b, c] = [house(0), house(1), house(2)];
     let houses = [a, b, c];
-    let links = mutual(&[(a, b)]);
+    let links = teams(vec![(a, None), (b, None), (c, Some(1))]);
     let views = vec![
         view(a, "Nuke", 0, true),
         view(b, "Nuke", 30, false),
-        view(c, "Nuke", 60, false),
+        view(c, "Nuke", 45, false),
     ];
 
-    let rows = grouped_super_rows(&houses, allies(&links), &views, Some(a));
-    assert_eq!(rows.len(), 2);
-    let team_a = rows.iter().find(|r| r.team == TeamKey::Named(0)).unwrap();
-    assert_eq!(
-        team_a.representative, a,
-        "stable representative is the first house"
-    );
-    assert_eq!(
-        (team_a.ready, team_a.total),
-        (1, 2),
-        "local 'a' counts into its team"
-    );
-    assert_eq!(team_a.nearest_seconds, 2);
-    assert!(
-        rows.iter().any(|r| r.team == TeamKey::Unteamed),
-        "c stays as no-team"
-    );
-}
-
-/// Local has no named team (it is alone): its own Supers are hidden, others
-/// still show in the no-team bucket.
-#[test]
-fn local_without_team_hides_its_own_supers() {
-    let [a, b] = [house(0), house(1)];
-    let houses = [a, b];
-    let links = mutual(&[]);
-    let views = vec![view(a, "Nuke", 0, true), view(b, "Nuke", 60, false)];
-
-    let rows = grouped_super_rows(&houses, allies(&links), &views, Some(a));
-    assert_eq!(rows.len(), 1, "only b's row remains; local a is hidden");
+    let rows = grouped_super_rows(&houses, links, &views, None, no_players);
     let unteamed = rows.iter().find(|r| r.team == TeamKey::Unteamed).unwrap();
-    assert_eq!((unteamed.ready, unteamed.total), (0, 1));
-    assert_eq!(unteamed.representative, b);
+    assert_eq!(
+        (unteamed.ready, unteamed.total),
+        (1, 2),
+        "both unteamed rivals counted in -"
+    );
+    assert_eq!(unteamed.nearest_seconds, 2);
+    assert_eq!(
+        unteamed.representative, a,
+        "first unteamed holder in house order"
+    );
+    assert!(
+        rows.iter().any(|r| r.team == TeamKey::Named(1)),
+        "c is team B"
+    );
 }
 
-/// A local house not present in `houses` has no team and hides nothing (its
-/// Supers could not be in `views` under a listed owner anyway).
+/// A local house not present in `houses` hides nothing.
 #[test]
 fn unknown_local_does_not_suppress_rows() {
     let [a, b] = [house(0), house(1)];
     let houses = [a, b];
-    let links = mutual(&[(a, b)]);
+    let links = teams(vec![(a, Some(0)), (b, Some(0))]);
     let views = vec![view(a, "Nuke", 0, true), view(b, "Nuke", 30, false)];
 
-    let rows = grouped_super_rows(&houses, allies(&links), &views, Some(house(99)));
+    let rows = grouped_super_rows(&houses, links, &views, Some(house(99)), no_players);
     let team_a = rows.iter().find(|r| r.team == TeamKey::Named(0)).unwrap();
     assert_eq!((team_a.ready, team_a.total), (1, 2));
 }
 
-/// Root changes never renumber teams, and adding a late ally to an existing
-/// component does not split it. Anchor is the first house in native order.
+/// A house whose team cannot be mapped falls into "-" rather than vanishing.
 #[test]
-fn team_order_is_stable_in_house_order() {
-    let [a, b, c, d] = [house(0), house(1), house(2), house(3)];
-    let houses = [a, b, c, d];
-    // Pair (c,d) comes first in insertion order, but (a,b) starts earlier in
-    // the house array, so it must be team A.
-    let links = mutual(&[(c, d), (a, b)]);
-    let views = vec![view(a, "Nuke", 15, false), view(c, "Nuke", 15, false)];
-    let rows = grouped_super_rows(&houses, allies(&links), &views, None);
-    assert_eq!(rows[0].team, TeamKey::Named(0));
-    assert_eq!(rows[0].representative, a);
-    assert_eq!(rows[1].team, TeamKey::Named(1));
-    assert_eq!(rows[1].representative, c);
-}
-
-/// `IsAlliedWith` is one-way: a house that allies another without being
-/// allied back does not join its team.
-#[test]
-fn one_way_alliance_does_not_form_a_team() {
+fn unmapped_house_joins_unteamed_bucket() {
     let [a, b] = [house(0), house(1)];
     let houses = [a, b];
-    let links = [(a, b)];
-    let views = vec![view(a, "Nuke", 0, true), view(b, "Nuke", 30, false)];
+    let links = teams(vec![(b, Some(2))]); // a has no entry -> None
+    let views = vec![view(a, "Nuke", 30, false), view(b, "Nuke", 45, false)];
 
-    let rows = grouped_super_rows(&houses, allies(&links), &views, None);
-    assert!(rows.iter().all(|row| row.team == TeamKey::Unteamed));
-    assert_eq!((rows[0].ready, rows[0].total), (1, 2));
+    let rows = grouped_super_rows(&houses, links, &views, None, no_players);
+    let unteamed = rows.iter().find(|r| r.team == TeamKey::Unteamed).unwrap();
+    assert_eq!((unteamed.ready, unteamed.total), (0, 1));
+    assert_eq!(unteamed.nearest_seconds, 2);
+    assert!(
+        rows.iter().any(|r| r.team == TeamKey::Named(2)),
+        "b is team C"
+    );
 }
 
-/// Every one-house team shares the "-" row, so its colour and blink house is
-/// the first holder in house order on every call. It came from a map whose
-/// order changed per call, so the row could switch house between frames.
+/// No Super views produce no rows.
 #[test]
-fn unteamed_row_takes_its_first_holder_in_house_order() {
-    let houses: Vec<_> = (0..8).map(house).collect();
+fn houses_without_super_views_produce_no_rows() {
+    let [a, b] = [house(0), house(1)];
+    let houses = [a, b];
+    let links = teams(vec![(a, Some(0)), (b, Some(0))]);
+    let rows = grouped_super_rows(&houses, links, &[], None, no_players);
+    assert!(rows.is_empty());
+}
+
+/// Player counts are taken per launch team and stored on each row; the
+/// no-team row's `(N)` caption reads from this field.
+#[test]
+fn player_counts_follow_the_launch_team() {
+    let [a, b, c] = [house(0), house(1), house(2)];
+    let houses = [a, b, c];
+    // a on team A, b on team B, c unteamed. Team A has 2 players, B has 1,
+    // and 4 players share the no-team bucket.
+    let links = teams(vec![(a, Some(0)), (b, Some(1)), (c, None)]);
     let views = vec![
-        view(houses[5], "Nuke", 30, false),
-        view(houses[3], "Nuke", 60, false),
+        view(a, "Nuke", 0, true),
+        view(b, "Nuke", 0, true),
+        view(c, "Nuke", 0, true),
     ];
-    for _ in 0..16 {
-        let rows = grouped_super_rows(&houses, allies(&[]), &views, None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].representative, houses[3]);
-    }
+    let counts = |team: Option<u8>| match team {
+        Some(0) => 2,
+        Some(1) => 1,
+        None => 4,
+        _ => 0,
+    };
+
+    let rows = grouped_super_rows(&houses, links, &views, None, counts);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.team == TeamKey::Named(0))
+            .unwrap()
+            .players,
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.team == TeamKey::Named(1))
+            .unwrap()
+            .players,
+        1
+    );
+    let unteamed = rows.iter().find(|r| r.team == TeamKey::Unteamed).unwrap();
+    assert_eq!(unteamed.players, 4);
+    assert_eq!(unteamed.team.label(unteamed.players), "(4)");
 }

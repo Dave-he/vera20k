@@ -1,4 +1,5 @@
-//! Tests of what `RuleSet::simulation_config_hash` covers.
+//! Tests of what `RuleSet::simulation_config_hash` and
+//! `RuleSet::file_inputs_hash` cover.
 
 use super::*;
 
@@ -651,4 +652,84 @@ fn simulation_config_hash_covers_canonical_smudge_anim_dimensions() {
         first.simulation_config_hash(),
         changed.simulation_config_hash()
     );
+}
+
+/// What a network start certifies of a game's picture and model files
+/// follows what the simulation reads from them: how long a building unfolds,
+/// a resource spawner's frames, whether a building leaves rubble, the length
+/// of an animation that deals damage or that a deployment waits on, a loaded
+/// model, the weather bolt's height and whether a scorching animation's
+/// frame is large. A file that only looks different leaves it alone, so its
+/// player starts with the others: another SHP supplying the same rubble
+/// frame, an effect image's frame count, the length of an animation that
+/// changes nothing but its picture, the height of one no reader measures and
+/// a scorching frame redrawn a pixel larger.
+#[test]
+fn file_inputs_hash_follows_what_the_simulation_reads_from_files() {
+    use crate::rules::building_rubble::RubbleArt;
+    let ini = IniFile::from_str(
+        "[General]\nWarpOut=WARPOUT\nWeatherConBolts=BOLT\n\
+         [BuildingTypes]\n0=B\n[B]\nLeaveRubble=yes\n\
+         [VehicleTypes]\n0=V\n[V]\nDeployingAnim=DEPLOY\n\
+         [TerrainTypes]\n0=TIBTRE01\n[TIBTRE01]\nSpawnsTiberium=yes\nIsAnimated=yes\n\
+         [Animations]\n0=FLASH\n1=BOLT\n2=BURN\n3=DEPLOY\n",
+    );
+    let art_ini = IniFile::from_str(
+        "[FLASH]\nRate=900\n[BOLT]\nRate=900\n[BURN]\nDamage=5\nScorch=yes\n[DEPLOY]\nRate=900\n",
+    );
+    let hash = |change: &dyn Fn(&mut RuleSet)| {
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art_ini).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+        change(&mut rules);
+        rules.file_inputs_hash()
+    };
+    let rubble = |shp: &str, shadow_frame| RubbleArt {
+        shp: shp.to_owned(),
+        body_frame: crate::rules::building_rubble::RUBBLE_BODY_FRAME,
+        shadow_frame,
+        picture: None,
+    };
+    let scorch_frame = |width: u16, height: u16| {
+        move |rules: &mut RuleSet| {
+            let burn = rules.art_entry_mut_for_test("BURN").unwrap();
+            (burn.frame_width, burn.frame_height) = (width, height);
+        }
+    };
+    let base = hash(&|_| {});
+    assert_eq!(hash(&|_| {}), base);
+    let with_rubble =
+        hash(&|rules| rules.set_building_rubble_art_for_test("B", rubble("b.shp", 7)));
+    for read in [
+        hash(&|rules| rules.set_buildup_control_for_test("B", [0, 20, 1])),
+        hash(&|rules| rules.set_terrain_spawner_frame_count_for_test("TIBTRE01", 24)),
+        hash(&|rules| rules.bind_anim_frame_count_for_test("BURN", 12)),
+        hash(&|rules| rules.bind_anim_frame_count_for_test("DEPLOY", 12)),
+        hash(&|rules| rules.supply_loaded_voxel_for_test("V")),
+        hash(&|rules| rules.bind_anim_shp_height_for_test("BOLT", 90)),
+        hash(&scorch_frame(61, 51)),
+        with_rubble,
+    ] {
+        assert_ne!(read, base);
+    }
+    assert_eq!(
+        hash(&|rules| rules.set_building_rubble_art_for_test("B", rubble("bt.shp", 9))),
+        with_rubble
+    );
+    for (drawn, what) in [
+        (
+            hash(&|rules| rules.set_effect_frame_count_for_test("WARPOUT", 6, 6)),
+            "an effect image's frames",
+        ),
+        (
+            hash(&|rules| rules.bind_anim_frame_count_for_test("FLASH", 12)),
+            "a picture-only animation's frames",
+        ),
+        (
+            hash(&|rules| rules.bind_anim_shp_height_for_test("BURN", 90)),
+            "an unmeasured animation's height",
+        ),
+        (hash(&scorch_frame(60, 50)), "a small scorching frame"),
+    ] {
+        assert_eq!(drawn, base, "{what}");
+    }
 }

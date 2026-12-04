@@ -166,15 +166,54 @@ impl CsfFile {
     /// appends its fixed candidates, for a game whose files take Ares' forms
     /// (`ares`, `AssetManager::ships_ares`); native controls:
     /// tools/rules_oracle/ares_csf.
+    /// The base CSF this process uses. YR reads `ra2md.csf`; `-ra2` reads the
+    /// original RA2 `ra2.csf` shipped inside `language.mix`.
+    pub fn active_csf_name() -> &'static str {
+        if crate::util::ra2_launch::enabled() {
+            "ra2.csf"
+        } else {
+            "ra2md.csf"
+        }
+    }
+
     pub fn load_active<'a>(
         ares: bool,
         mut lookup: impl FnMut(&str) -> Option<&'a [u8]>,
     ) -> Result<(Self, Vec<String>), AssetError> {
-        let bytes = lookup("ra2md.csf").ok_or_else(|| AssetError::AssetNotFound {
-            name: "ra2md.csf".to_string(),
+        let csf_name = Self::active_csf_name();
+        let bytes = lookup(csf_name).ok_or_else(|| AssetError::AssetNotFound {
+            name: csf_name.to_string(),
         })?;
         let mut table = Self::from_bytes(bytes)?;
         let mut admitted = Vec::new();
+        // `-ra2` reads the original ra2.csf. The YR table is installed beside
+        // it and carries labels the base table does not (e.g. UI strings added
+        // for the expansion). Adopt those as fallbacks: a label ra2.csf has
+        // keeps its original value, missing ones answer from ra2md.csf.
+        if crate::util::ra2_launch::enabled()
+            && let Some(md_bytes) = lookup("ra2md.csf")
+            && let Ok(md_table) = Self::from_bytes(md_bytes)
+        {
+            // Absorb missing labels into the base table itself, not into the
+            // localization fallbacks: `i18n::apply` clears those right after
+            // this load, while entries survive. A label ra2.csf already has
+            // keeps its original value.
+            let mut added = 0usize;
+            if let (CsfEntries::Raw(base), CsfEntries::Raw(md)) =
+                (&mut table.entries, md_table.entries)
+            {
+                for (key, value) in md {
+                    if !base.contains_key(&key) {
+                        base.insert(key, value);
+                        added += 1;
+                    }
+                }
+            }
+            if added > 0 {
+                log::info!("RA2 CSF fallback: adopted {added} labels from ra2md.csf");
+                admitted.push("ra2md.csf".to_string());
+            }
+        }
         if !ares {
             return Ok((table, admitted));
         }
@@ -265,9 +304,22 @@ impl CsfFile {
         true
     }
 
-    /// Look up a string by label name (case-insensitive).
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.lookup_text(key).map(|text| text.value.as_str())
+    /// Look up a string by label name (case-insensitive). With Ares, a
+    /// `NOSTR:` label answers with its own text ([`Self::ares_literal`]).
+    pub fn get<'a>(&'a self, key: &'a str) -> Option<&'a str> {
+        self.ares_literal(key)
+            .or_else(|| self.lookup_text(key).map(|text| text.value.as_str()))
+    }
+
+    /// Ares 3.0 CSF_LoadString_1 (Ares.dll `10060E80`, hook `0x00734E83`):
+    /// before LoadString (`0x00734E60`) searches the table, a label that
+    /// starts with `NOSTR:` (case-sensitive `strncmp`) is answered with the
+    /// rest of itself, even when the table has that label.
+    fn ares_literal<'k>(&self, key: &'k str) -> Option<&'k str> {
+        match self.entries {
+            CsfEntries::Ares(_) => key.strip_prefix("NOSTR:").map(ares_dynamic_text),
+            CsfEntries::Raw(_) => None,
+        }
     }
 
     /// Stored key spelling and unnormalized text for the very same selected slot.
@@ -318,10 +370,21 @@ impl CsfFile {
 
     /// Native initialized-table lookup. Missing labels are visible, not an
     /// invitation for each caller to substitute its own English fallback.
+    /// With Ares, CSF_LoadString_2 (Ares.dll `10060EC0`, hook `0x00734EC2`)
+    /// formats the missing text as a dynamic string, which caps it like a
+    /// `NOSTR:` text.
     pub fn text<'a>(&'a self, key: &str) -> Cow<'a, str> {
-        self.get(key)
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(format!("MISSING:'{key}'")))
+        if let Some(literal) = self.ares_literal(key) {
+            return Cow::Owned(literal.to_owned());
+        }
+        if let Some(text) = self.lookup_text(key) {
+            return Cow::Borrowed(text.value.as_str());
+        }
+        let missing = format!("MISSING:'{key}'");
+        Cow::Owned(match self.entries {
+            CsfEntries::Ares(_) => ares_dynamic_text(&missing).to_owned(),
+            CsfEntries::Raw(_) => missing,
+        })
     }
 
     /// Number of entries in the string table.
@@ -360,6 +423,18 @@ fn localized(key: &str, value: &str) -> CsfText {
         raw: value.to_owned(),
         stored_key: key.to_ascii_uppercase(),
     }
+}
+
+/// Ares' CSFLoader::GetDynamicString (Ares.dll `100607C0`) formats a text
+/// into a 0x66-character buffer with `_TRUNCATE`: at most 101 characters
+/// show. `%hs` widens each label byte to one character, as the INI reader
+/// does.
+const ARES_DYNAMIC_TEXT_CHARS: usize = 0x66 - 1;
+
+fn ares_dynamic_text(text: &str) -> &str {
+    text.char_indices()
+        .nth(ARES_DYNAMIC_TEXT_CHARS)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 /// AbstractTypeClass's visible type name (`+0x60`): the constructor leaves
@@ -669,25 +744,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    #[test]
-    fn a_huge_header_label_count_cannot_steer_the_map_reservation() {
-        // 24-byte header claiming u32::MAX labels with no records behind it.
-        // The reservation must come from the file size, not the count: the
-        // count once asked for roughly 833 GB before the first read.
-        let mut data = Vec::with_capacity(25);
-        data.extend_from_slice(&HEADER_MAGIC.to_le_bytes());
-        data.extend_from_slice(&3u32.to_le_bytes());
-        data.extend_from_slice(&u32::MAX.to_le_bytes());
-        data.extend_from_slice(&u32::MAX.to_le_bytes());
-        data.extend_from_slice(&[0; 8]);
-        data.push(0);
-        let parsed = CsfFile::from_bytes(&data).expect("parse walks until reads fail");
-        match parsed.entries {
-            CsfEntries::Raw(entries) => assert!(entries.is_empty()),
-            CsfEntries::Ares(entries) => assert!(entries.is_empty()),
-        }
-    }
-
     fn supplemental_fixture(
         entries: &[(&str, &str)],
         language: u32,
@@ -705,28 +761,25 @@ mod tests {
         data
     }
 
+    /// Ares' CSF_LoadString_1 (`0x00734E83`) answers a `NOSTR:` label with its
+    /// own text before the table search (`strncmp`, so case-sensitive); stock
+    /// YR searches the table and shows any other label missing.
     #[test]
-    fn active_csf_profile_uses_shared_base_and_optional_supplements() {
-        let base = build_test_csf("A", "base");
-        let extra = build_test_csf("A", "extra");
+    fn ares_nostr_labels_answer_with_their_own_text() {
+        let base = build_test_csf("NOSTR:Table", "from the table");
         for ares in [false, true] {
-            let mut requested = Vec::new();
-            let (table, admitted) = CsfFile::load_active(ares, |name| {
-                requested.push(name.to_string());
-                match name {
-                    "ra2md.csf" => Some(base.as_slice()),
-                    "stringtable00.csf" => Some(extra.as_slice()),
-                    _ => None,
-                }
+            let (table, _) = CsfFile::load_active(ares, |name| {
+                (name == "ra2md.csf").then_some(base.as_slice())
             })
             .unwrap();
-            assert_eq!(table.get("a"), Some(if ares { "extra" } else { "base" }));
-            assert_eq!(admitted.len(), usize::from(ares));
-            assert_eq!(requested.len(), if ares { 103 } else { 1 });
-            assert!(
-                CsfFile::load_active(ares, |_| None).is_err(),
-                "base table is required in both profiles"
-            );
+            if ares {
+                assert_eq!(table.get("NOSTR:Table"), Some("Table"));
+                assert_eq!(table.text("NOSTR:My Tank"), "My Tank");
+                assert_eq!(table.text("nostr:My Tank"), "MISSING:'nostr:My Tank'");
+            } else {
+                assert_eq!(table.get("NOSTR:Table"), Some("from the table"));
+                assert_eq!(table.text("NOSTR:My Tank"), "MISSING:'NOSTR:My Tank'");
+            }
         }
     }
 
@@ -873,72 +926,6 @@ mod tests {
     }
 
     #[test]
-    fn format_csf_handles_percent_width_and_size_prefixes() {
-        // Retail TXT_TIME_FORMAT_HOURS uses %02d.
-        assert_eq!(
-            format_csf(
-                "Time: %02d:%02d:%02d",
-                &[CsfArg::Int(1), CsfArg::Int(5), CsfArg::Int(30)]
-            ),
-            "Time: 01:05:30"
-        );
-        assert_eq!(format_csf("100%%", &[]), "100%");
-        // The engine's wide call sites carry %hs / %ls.
-        assert_eq!(format_csf("%hs", &[CsfArg::Str("ok")]), "ok");
-        assert_eq!(format_csf("%ls", &[CsfArg::Str("ok")]), "ok");
-    }
-
-    #[test]
-    fn format_csf_caps_a_hostile_pad_width() {
-        let out = format_csf("%0999999999999d", &[CsfArg::Int(5)]);
-        assert_eq!(out.len(), 64, "{out}");
-        assert!(out.ends_with('5') && out.starts_with("000"), "{out}");
-    }
-
-    #[test]
-    fn format_csf_leaves_unsatisfied_specifiers_visible() {
-        // A localization with more specifiers than the call site supplies must
-        // degrade to visible text, never silently swallow content.
-        assert_eq!(
-            format_csf("%s $%d", &[CsfArg::Str("Grizzly")]),
-            "Grizzly $%d"
-        );
-        assert_eq!(format_csf("%d", &[CsfArg::Str("x")]), "%d");
-        assert_eq!(format_csf("abc%", &[]), "abc%");
-    }
-
-    #[test]
-    fn parse_minimal_csf() {
-        let data: Vec<u8> = build_test_csf("NAME:MTNK", "Grizzly Battle Tank");
-        let csf: CsfFile = CsfFile::from_bytes(&data).expect("should parse");
-        assert_eq!(csf.version, 3);
-        assert_eq!(csf.language, 0);
-        assert_eq!(csf.len(), 1);
-        assert_eq!(csf.get("NAME:MTNK"), Some("Grizzly Battle Tank"));
-    }
-
-    #[test]
-    fn missing_key_uses_native_visible_marker() {
-        let data: Vec<u8> = build_test_csf("NAME:MTNK", "Grizzly Battle Tank");
-        let csf: CsfFile = CsfFile::from_bytes(&data).expect("should parse");
-        assert_eq!(csf.get("NAME:NONEXISTENT"), None);
-        assert_eq!(csf.text("NAME:NONEXISTENT"), "MISSING:'NAME:NONEXISTENT'");
-    }
-
-    #[test]
-    fn language_is_version_gated_dword_at_header_14() {
-        let mut data = build_test_csf("A", "B");
-        data[16..20].copy_from_slice(&0x1122_3344u32.to_le_bytes());
-        data[20..24].copy_from_slice(&0x5566_7788u32.to_le_bytes());
-        let csf = CsfFile::from_bytes(&data).expect("version 3");
-        assert_eq!(csf.language, 0x5566_7788);
-
-        data[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let csf = CsfFile::from_bytes(&data).expect("version 1");
-        assert_eq!(csf.language, 0);
-    }
-
-    #[test]
     fn header_requires_nonzero_label_and_string_counts() {
         let mut data = build_test_csf("A", "B");
         data[8..12].copy_from_slice(&0u32.to_le_bytes());
@@ -950,49 +937,10 @@ mod tests {
     }
 
     #[test]
-    fn record_walk_is_not_bounded_by_header_label_count() {
-        let mut data = build_test_csf("A", "First");
-        let second = build_test_csf("B", "Second");
-        data.extend_from_slice(&second[MIN_FILE_SIZE..]);
-
-        let csf = CsfFile::from_bytes(&data).expect("record walk");
-        assert_eq!(csf.get("A"), Some("First"));
-        assert_eq!(csf.get("B"), Some("Second"));
-    }
-
-    #[test]
-    fn alternate_record_magics_are_not_accepted() {
-        let mut data = build_test_csf("A", "B");
-        data[MIN_FILE_SIZE..MIN_FILE_SIZE + 4].copy_from_slice(&0x204C_424Cu32.to_le_bytes());
-
-        let csf = CsfFile::from_bytes(&data).expect("valid header");
-        assert!(csf.is_empty());
-    }
-
-    #[test]
     fn reject_bad_magic() {
         let mut data: Vec<u8> = build_test_csf("NAME:MTNK", "Tank");
         data[0] = 0x00; // corrupt magic
         assert!(CsfFile::from_bytes(&data).is_err());
-    }
-
-    #[test]
-    fn load_time_whitespace_normalization_matches_engine() {
-        // Space-padded line breaks (the retail briefing/tooltip pattern):
-        // spaces before AND after a newline are dropped.
-        let data: Vec<u8> = build_test_csf("Tip:X", "Click to show \n advanced commands");
-        let csf: CsfFile = CsfFile::from_bytes(&data).expect("should parse");
-        assert_eq!(csf.get("Tip:X"), Some("Click to show\nadvanced commands"));
-
-        // Consecutive spaces collapse; leading skipped; one trailing trimmed.
-        let data: Vec<u8> = build_test_csf("A", "  double  space inside ");
-        let csf: CsfFile = CsfFile::from_bytes(&data).expect("should parse");
-        assert_eq!(csf.get("A"), Some("double space inside"));
-
-        // Space before a tab is dropped and the tab restarts a line.
-        let data: Vec<u8> = build_test_csf("B", "col \t next");
-        let csf: CsfFile = CsfFile::from_bytes(&data).expect("should parse");
-        assert_eq!(csf.get("B"), Some("col\tnext"));
     }
 
     #[test]

@@ -24,6 +24,9 @@ const CERTIFICATE_V2_DOMAIN: &[u8] = b"VERA20k relay ordering certificate v2\0";
 const CERTIFICATE_PACING_OFF: u8 = 1;
 // VO2C flags byte: the relay orders this one-source match.
 const CERTIFICATE_ORDERED_ALONE: u8 = 2;
+// VO2C flags byte: continuous pacing, which may seal any whole rate from the
+// certificate's down to `CONTINUOUS_FLOOR` (README, Pace).
+const CERTIFICATE_PACING_CONTINUOUS: u8 = 4;
 const MAX_MATCH_SECONDS: u64 = 24 * 60 * 60;
 const START_DELAY_MS: u64 = 200;
 const MAX_HISTORY_ENTRIES: usize = 4096;
@@ -47,6 +50,14 @@ pub const ABSENT_MS: u64 = 600_000;
 /// VERA: once started, a source silent this long is named in the other
 /// players' STATUS until it is heard again (README "Silence").
 const SILENT_NOTICE_MS: u64 = 10_000;
+/// VERA: a player whose game has lagged behind the sealed frames this long,
+/// and then reports it runs fewer than are sealed, is named in every player's
+/// STATUS (README "Behind")...
+const BEHIND_NOTICE_MS: u64 = 10_000;
+/// ...until its game has reported keeping up this long: longer than a game
+/// reports keeping up after a stall before its new backlog counts
+/// (`PACE_BACKLOG_MS`).
+const BEHIND_CLEAR_MS: u64 = 5_000;
 // A started room ends at its final frame, which pauses postpone, and silence
 // ends an abandoned one. Past this age it is retired anyway: a day of play and
 // as long again paused.
@@ -55,10 +66,16 @@ pub(super) const ROOM_LIFETIME_MS: u64 =
 // After a resume nobody may pause for this long, so no player can hold a
 // match paused by pausing again after every resume.
 const PAUSE_COOLDOWN_MS: u64 = 30_000;
+// VERA: a player's game speed changes are at least this far apart (README
+// "Speed"), so no player can flood a match with speed changes and their
+// lines. gamemd's Game Controls slider has no limit (`0x004E1DE0`); the
+// status of a refused request says so, and the game tells its player.
+const SPEED_COOLDOWN_MS: u64 = 10_000;
 const ENTRY_OVERHEAD: usize = 128;
 const READY_REQUEST: u8 = 0;
 const PULL_REQUEST: u8 = 2;
 const PAUSE_REQUEST: u8 = 5;
+const SPEED_REQUEST: u8 = 9;
 /// Every this many frames each client reports its post-Logic checksum; the
 /// relay takes no other frame's.
 pub const CHECKSUM_INTERVAL: u32 = 15;
@@ -71,10 +88,16 @@ const RATE_EVENT: u8 = 10;
 const RATE_ENTRY_BYTES: usize = 16;
 const DESYNC_EVENT: u8 = 11;
 const DESYNC_ENTRY_BYTES: usize = 27;
+pub(super) const SPEED_EVENT: u8 = 13;
+const SPEED_ENTRY_BYTES: usize = 16;
+// Not a history entry, so outside PACK's four kind bits.
+const SPEED_STATUS_EVENT: u8 = 16;
 /// Every canonical record's head: kind u8, sequence u64, frame u32.
 pub(super) const CANONICAL_HEAD: usize = 13;
 // A RATE record after its head: frames per second u16 and the slow source u8.
 pub(super) const RATE_TAIL: usize = RATE_ENTRY_BYTES - CANONICAL_HEAD;
+// A SPEED record after its head: frames per second u16 and the player u8.
+pub(super) const SPEED_TAIL: usize = SPEED_ENTRY_BYTES - CANONICAL_HEAD;
 // A DESYNC record after its head: sample frame u32, outlier source u8 and
 // checksum u32, other source u8 and checksum u32.
 pub(super) const DESYNC_TAIL: usize = DESYNC_ENTRY_BYTES - CANONICAL_HEAD;
@@ -90,13 +113,19 @@ pub(super) const DESYNC_BATCH: u64 = u64::MAX - 1;
 /// certificate may name. The game's test in `net::lockstep` pins each
 /// selectable speed to one of them.
 pub const FRAME_RATES: [u16; 8] = [90, 60, 45, 30, 20, 15, 12, 10];
+/// The slowest rate continuous pacing seals at, Game Speed's slowest row.
+pub const CONTINUOUS_FLOOR: u16 = FRAME_RATES[FRAME_RATES.len() - 1];
 // A player's report counts this long; a silent client slows nobody.
 const PACE_REPORT_MS: u64 = 3_000;
 // Clients report every `PACE_INTERVAL_MS`, so a report on time never lapses.
 const _: () = assert!(PACE_INTERVAL_MS < PACE_REPORT_MS);
-// The share of each second a reporter's simulation may take at a rate it
-// can hold; the rest draws and catches up.
-const SUSTAIN_PERCENT: u32 = 80;
+/// The share of each second a reporter's simulation may take at a rate it
+/// can hold; the rest draws and catches up. The game's online render pacing
+/// leaves its simulation the same share between presents.
+pub const SUSTAIN_PERCENT: u32 = 80;
+// Frames must wait on a client this long before it counts as lagging
+// (`PaceLag`).
+const PACE_BACKLOG_MS: u32 = 2_000;
 // Rate changes are at least this far apart, so reports show a step's effect
 // before the next one.
 const PACE_STEP_MS: u64 = 5_000;
@@ -104,6 +133,49 @@ const PACE_STEP_MS: u64 = 5_000;
 // slowdown this soon after a raise doubles the wait, up to the cap.
 const PACE_RAISE_MS: u64 = 30_000;
 const PACE_RAISE_MAX_MS: u64 = 300_000;
+// Behind this long without a break, a player's tick cost no longer speaks
+// for it: what it ran does. A PC whose ticks are quick can still fall behind
+// when drawing and copying the world leave it too little of each second
+// (2026-11-21, match 1e9fac21: 8 ms ticks, 55 frames a second at 60 Hz).
+const SUSTAINED_BEHIND_MS: u64 = 2_000;
+// Continuous pacing is one loop (`OrderingRoom::continuous_change`): each
+// player's capacity is what it ran while frames waited on it, the clock seals
+// this share of the slowest capacity, less what waits on that player...
+const CONTINUOUS_HOLD_PERCENT: u32 = 90;
+// ...over this long, so its backlog drains in about that time...
+const DRAIN_MS: u64 = 10_000;
+// ...but by no more than this share of its capacity, so a long stall's
+// backlog takes longer instead of halting everyone else.
+const DRAIN_PERCENT: u32 = 40;
+// A capacity measured while lagging speaks alone for its player until it has
+// kept up for its raise wait; then it grows once by `RAISE_PERCENT`, and once
+// more after each further wait it keeps up, never a little at a time: the
+// speed changes seldom, and only after the player held the last one. The
+// wait starts at `RAISE_AFTER_MS` and doubles, up to `RAISE_AFTER_MAX_MS`,
+// each time the player lags again after a raise (it could not hold it); a
+// raise that held `RAISE_HELD_MS` starts it over. A PC that is steadily
+// slow, or slow in a fight every minute, is raised less and less often; one
+// that recovers climbs.
+const RAISE_AFTER_MS: u64 = 30_000;
+const RAISE_AFTER_MAX_MS: u64 = 120_000;
+const RAISE_PERCENT: u32 = 20;
+const RAISE_HELD_MS: u64 = 60_000;
+// Continuous pacing moves the clock a step at most this often: every change
+// reaches every player, so few...
+const CONTINUOUS_STEP_MS: u64 = 5_000;
+// ...down by at most this share of its rate, so a hitch of a few seconds
+// (loading pictures) slows the others for its seconds, as native lockstep
+// stops them for it, while a PC that drops for good is reached in two
+// steps...
+const CONTINUOUS_STEP_DOWN_PERCENT: u32 = 50;
+// ...and up by at most this share...
+const CONTINUOUS_STEP_PERCENT: u32 = 25;
+// ...and either way only for at least this share of its rate, so a noisy
+// estimate does not wobble the game's speed.
+const CONTINUOUS_CHANGE_MIN_PERCENT: u32 = 5;
+// A report this share under what the clock runs for its player is a new low
+// point (`PaceReport::hold`).
+const CONTINUOUS_RAISE_MIN_PERCENT: u32 = 3;
 const PUSH_WINDOW: u64 = 64;
 const PUSH_LEASE_MS: u64 = 3_000;
 const PUSH_STATUS_MS: u64 = 250;
@@ -147,6 +219,11 @@ pub enum CertificatePacing {
     On,
     /// `VO2C` with the host's pacing switch off: the clock keeps its rate.
     Off,
+    /// `VO2C` whose members read any whole rate: the clock slows to what the
+    /// slowest player holds, down to [`CONTINUOUS_FLOOR`], and speeds up half
+    /// the way back at a time, as Spring's speed control does
+    /// (`CGameServer::LagProtection`).
+    Continuous,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +235,7 @@ pub struct OrderingCertificate {
     pub pacing: CertificatePacing,
     /// `VO2C` only: the relay orders this match although it has one source,
     /// a person who watches AI play, so that others can watch it too
-    /// (docs/Networking.md, Watching). See [`Self::relay_orders`].
+    /// (docs/en/Networking.md, Watching). See [`Self::relay_orders`].
     pub ordered_alone: bool,
 }
 
@@ -175,11 +252,16 @@ impl OrderingCertificate {
             }
             (ORDERING_CERTIFICATE_V2_LEN, Some(magic)) if magic == CERTIFICATE_V2_MAGIC => {
                 let flags = bytes[34];
-                if flags & !(CERTIFICATE_PACING_OFF | CERTIFICATE_ORDERED_ALONE) != 0 {
+                let pacing_flags = CERTIFICATE_PACING_OFF | CERTIFICATE_PACING_CONTINUOUS;
+                if flags & !(pacing_flags | CERTIFICATE_ORDERED_ALONE) != 0
+                    || flags & pacing_flags == pacing_flags
+                {
                     return Err(RelayError::Malformed);
                 }
                 let pacing = if flags & CERTIFICATE_PACING_OFF != 0 {
                     CertificatePacing::Off
+                } else if flags & CERTIFICATE_PACING_CONTINUOUS != 0 {
+                    CertificatePacing::Continuous
                 } else {
                     CertificatePacing::On
                 };
@@ -238,8 +320,8 @@ impl OrderingCertificate {
 
     /// The HTTPS lobby signs this public manifest separately from hop tickets.
     /// Layout: VO1C, room16, LE mask32, LE Hz16, LE expiry64, domain HMAC32;
-    /// VO2C adds a flags byte (bit 0: pacing off, bit 1: ordered alone) before
-    /// its own domain's HMAC.
+    /// VO2C adds a flags byte (bit 0: pacing off, bit 1: ordered alone, bit 2:
+    /// continuous pacing) before its own domain's HMAC.
     pub fn sign(self, key: &SecretKey) -> Result<Vec<u8>, RelayError> {
         self.validate()?;
         let alone = if self.ordered_alone {
@@ -251,6 +333,10 @@ impl OrderingCertificate {
             CertificatePacing::Legacy => (CERTIFICATE_MAGIC, None),
             CertificatePacing::On => (CERTIFICATE_V2_MAGIC, Some(alone)),
             CertificatePacing::Off => (CERTIFICATE_V2_MAGIC, Some(CERTIFICATE_PACING_OFF | alone)),
+            CertificatePacing::Continuous => (
+                CERTIFICATE_V2_MAGIC,
+                Some(CERTIFICATE_PACING_CONTINUOUS | alone),
+            ),
         };
         let mut bytes = Vec::with_capacity(ORDERING_CERTIFICATE_V2_LEN);
         bytes.extend_from_slice(magic);
@@ -306,6 +392,53 @@ impl OrderPace {
     }
 }
 
+/// How a client judges its [`OrderPace`]: the game's pace meter and the
+/// relay's pace replays both use it. Lagging means frames waited on it for
+/// `PACE_BACKLOG_MS`; behind also means two report windows in a row with
+/// frames waiting ran fewer than the clock sealed, but some: a world that
+/// ran none was held by something other than speed. Times are wrapping
+/// milliseconds.
+#[derive(Debug, Default)]
+pub struct PaceLag {
+    backlog_since: Option<u32>,
+    slow_windows: u8,
+}
+
+impl PaceLag {
+    /// Samples the frames waiting at `now`. A backlog is at least an eighth
+    /// of a second's frames at `rate`, and at least four; fewer end it.
+    pub fn observe(&mut self, now: u32, waiting: usize, rate: u16) {
+        if waiting >= usize::from(rate / 8).max(4) {
+            self.backlog_since.get_or_insert(now);
+        } else {
+            self.backlog_since = None;
+        }
+    }
+
+    /// The pace of a report window that ran `ran` frames a second while the
+    /// clock sealed `rate`.
+    pub fn classify(&mut self, now: u32, ran: u16, rate: u16) -> OrderPace {
+        self.slow_windows = if ran > 0 && ran < rate && self.backlog_since.is_some() {
+            self.slow_windows.saturating_add(1)
+        } else {
+            0
+        };
+        let lagging = self
+            .backlog_since
+            .is_some_and(|since| now.wrapping_sub(since) >= PACE_BACKLOG_MS);
+        match (lagging, self.slow_windows >= 2) {
+            (false, _) => OrderPace::KeepingUp,
+            (true, true) => OrderPace::Behind,
+            (true, false) => OrderPace::CatchingUp,
+        }
+    }
+
+    /// Starts over, as after a deliberate wait.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// The rates a match certified at `tick_hz` may be sealed at, fastest first:
 /// its own and at most two Game Speed rows slower. A player whose PC cannot
 /// keep up slows the match this far and no further.
@@ -315,6 +448,17 @@ pub fn paced_rates(tick_hz: u16) -> &'static [u16] {
         .position(|&rate| rate == tick_hz)
         .unwrap_or(FRAME_RATES.len() - 1);
     &FRAME_RATES[fastest..(fastest + 3).min(FRAME_RATES.len())]
+}
+
+/// Rates allowed by the certificate: a fixed rate with pacing off, one of
+/// the [`paced_rates`] rows with ordinary pacing, or any whole rate down to
+/// [`CONTINUOUS_FLOOR`] with continuous pacing.
+pub fn admits_rate(tick_hz: u16, pacing: CertificatePacing, rate: u16) -> bool {
+    match pacing {
+        CertificatePacing::Continuous => (CONTINUOUS_FLOOR.min(tick_hz)..=tick_hz).contains(&rate),
+        CertificatePacing::Off => rate == tick_hz,
+        CertificatePacing::On | CertificatePacing::Legacy => paced_rates(tick_hz).contains(&rate),
+    }
 }
 
 /// Frames the relay seals at once at `rate`, about fifteen turns a second:
@@ -384,6 +528,38 @@ pub struct OrderStatus {
     /// heard from for `SILENT_NOTICE_MS` (README "Silence"). 0 while it heard
     /// every player lately, and always from a relay that does not tell.
     pub silent_sources: u32,
+    /// VERA: a player's STATUS only: the active sources named as unable to
+    /// keep up with the match (README "Behind"), none of them silent. 0 while
+    /// every player keeps up, and always from a relay that does not tell.
+    pub behind_sources: u32,
+}
+
+/// VERA: the players a player's STATUS names after its hop feedback:
+/// `[silent sources u32]` while any is silent or behind, then `[sources
+/// behind u32]` while any is behind (README "Silence" and "Behind").
+#[derive(Clone, Copy)]
+pub(super) struct StatusNames {
+    silent: u32,
+    behind: u32,
+}
+
+impl StatusNames {
+    /// The bytes [`Self::append`] adds.
+    fn tail_len(self) -> usize {
+        let fields = usize::from(self.silent | self.behind != 0) + usize::from(self.behind != 0);
+        fields * std::mem::size_of::<u32>()
+    }
+
+    /// Appends them to an encoded STATUS. A reader tells the fields apart
+    /// by their order, so the silent sources come first whenever both do.
+    fn append(self, status: &mut Vec<u8>) {
+        if self.silent | self.behind != 0 {
+            status.extend_from_slice(&self.silent.to_le_bytes());
+        }
+        if self.behind != 0 {
+            status.extend_from_slice(&self.behind.to_le_bytes());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -420,13 +596,23 @@ pub enum OrderEntry {
         lost: bool,
     },
     /// A barrier after `frame`: later frames are sealed `frames_per_second`
-    /// apart, one of `paced_rates` of the certificate's rate. `source` is the
-    /// player who could not keep up; `None` steps back up.
+    /// apart, a rate the certificate admits ([`admits_rate`]). `source` is
+    /// the player who could not keep up; `None` speeds back up.
     Rate {
         sequence: u64,
         frame: u32,
         frames_per_second: u16,
         source: Option<u8>,
+    },
+    /// VERA: a barrier after `frame`: player `source` set the match's game
+    /// speed. Later frames are sealed `frames_per_second` apart, one of
+    /// [`FRAME_RATES`] no faster than the certificate's, and pacing raises
+    /// the clock no faster than it (README "Speed").
+    Speed {
+        sequence: u64,
+        frame: u32,
+        frames_per_second: u16,
+        source: u8,
     },
     /// A barrier after `frame`: players' checksums of `sample_frame`
     /// differed. `outlier` reported a value the majority did not (of two,
@@ -442,6 +628,31 @@ pub enum OrderEntry {
     },
 }
 
+/// VERA: why the relay left a player's speed request unapplied (README
+/// "Speed"), its byte in the speed status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpeedRefusal {
+    /// The player set the speed less than `SPEED_COOLDOWN_MS` ago.
+    Cooldown = 1,
+    /// The match is paused.
+    Paused = 2,
+    /// The match takes no change now: it has not started, not every
+    /// player's game reads one, or the relay could not store it.
+    Unavailable = 3,
+}
+
+impl SpeedRefusal {
+    fn from_byte(byte: u8) -> Result<Self, RelayError> {
+        match byte {
+            1 => Ok(Self::Cooldown),
+            2 => Ok(Self::Paused),
+            3 => Ok(Self::Unavailable),
+            _ => Err(RelayError::Malformed),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum OrderEvent {
     /// Control acknowledgement only. The canonical Pause entry owns admission.
@@ -452,6 +663,15 @@ pub enum OrderEvent {
         epoch: u64,
         paused: bool,
         frame: u32,
+    },
+    /// VERA: the reply to a speed request (README "Speed"). The canonical
+    /// Speed entry owns the change; `refused` says why the request held,
+    /// `request_id`, was not applied.
+    SpeedStatus {
+        supported_sources: u32,
+        active_sources: u32,
+        request_id: u64,
+        refused: Option<SpeedRefusal>,
     },
     Ready {
         ready_mask: u32,
@@ -480,15 +700,13 @@ pub enum OrderEvent {
     Unrecognized,
 }
 
-#[derive(Clone)]
 pub(super) struct SealedBatch {
     pub(super) id: u64,
     pub(super) opaque: Vec<u8>,
 }
 
-#[derive(Clone)]
 pub(super) struct ClientOrdering {
-    certificate: Vec<u8>,
+    certificate: OrderingCertificate,
     agreement: [u8; 32],
     // The four most recently sealed batches retain their exact bytes.
     // Accepted entries stay cached until a new batch needs the slot, so this
@@ -507,7 +725,7 @@ pub(super) struct ClientOrdering {
 
 impl ClientOrdering {
     /// A player's or a watcher's state for a match it has not yet ordered in.
-    fn new(certificate: Vec<u8>, agreement: [u8; 32], tick_hz: u16) -> Self {
+    fn new(certificate: OrderingCertificate, agreement: [u8; 32]) -> Self {
         Self {
             certificate,
             agreement,
@@ -516,7 +734,7 @@ impl ClientOrdering {
             accepted_through: 0,
             restoring: false,
             leave: None,
-            link: crate::link::ClientLink::new(tick_hz),
+            link: crate::link::ClientLink::new(certificate.tick_hz),
         }
     }
 
@@ -542,18 +760,15 @@ impl ClientSession {
     pub const ORDERING_SUBMISSION_WINDOW: usize = 4;
 
     /// Move the current stream cache at hop-lease promotion, after the old
-    /// route's last receive/submit. Candidate creation alone is only a snapshot.
+    /// route's last receive/submit. A renewal candidate holds no ordering
+    /// until this moves it.
     ///
     /// Also moves the path measurement (spec §4.7): `loss‰`, `srtt`, `base`
     /// and the uplink state carry over; this hop's `down` window, send log
     /// and loss cursor start empty. The next `poll_uplink` on this session
     /// sends an UPLINK at once, with PUSH and every unacknowledged batch.
     pub fn adopt_ordering_from(&mut self, previous: &mut Self) -> Result<(), RelayError> {
-        if self.ticket.room != previous.ticket.room
-            || self.ticket.source != previous.ticket.source
-            || self.ticket.player != previous.ticket.player
-            || self.ticket.generation != previous.ticket.generation
-        {
+        if !self.ticket.same_identity(&previous.ticket) {
             return Err(RelayError::Authentication);
         }
         self.ordering = previous.ordering.take();
@@ -578,6 +793,40 @@ impl ClientSession {
         }
     }
 
+    /// The lobby's ordering certificate, parsed, if it names this hop's room
+    /// and, for a player, its source. Only the relay checks its signature.
+    pub fn admit_certificate(&self, certificate: &[u8]) -> Result<OrderingCertificate, RelayError> {
+        let parsed = OrderingCertificate::parse(certificate)?;
+        if parsed.room != self.ticket.room
+            || (!self.is_watching() && parsed.sources_mask & (1 << self.ticket.source) == 0)
+        {
+            return Err(RelayError::Authentication);
+        }
+        Ok(parsed)
+    }
+
+    /// Starts this hop's ordering for the match `certificate` and `agreement`
+    /// name, or checks that a later Ready names the same one.
+    fn join_ordering(&mut self, certificate: &[u8], agreement: [u8; 32]) -> Result<(), RelayError> {
+        let parsed = self.admit_certificate(certificate)?;
+        match &self.ordering {
+            Some(current)
+                if current.certificate.same_match(&parsed) && current.agreement == agreement =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(RelayError::Authentication),
+            None => {
+                self.ordering = Some(ClientOrdering::new(parsed, agreement));
+                #[cfg(any(test, feature = "test-support"))]
+                if self.measured_good {
+                    self.preset_uplink_measured_good();
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn configure_ordering(
         &mut self,
         certificate: &[u8],
@@ -587,32 +836,12 @@ impl ClientSession {
         if !self.ready {
             return Err(RelayError::Unregistered);
         }
-        let parsed = OrderingCertificate::parse(certificate)?;
-        if parsed.room != self.ticket.room || parsed.sources_mask & (1 << self.ticket.source) == 0 {
+        if self.is_watching() {
             return Err(RelayError::Authentication);
         }
-        let certificate = certificate.to_vec();
-        if let Some(current) = &mut self.ordering {
-            let old = OrderingCertificate::parse(&current.certificate)?;
-            if !old.same_match(&parsed) || current.agreement != agreement {
-                return Err(RelayError::Authentication);
-            }
-            if parsed.expires > old.expires {
-                current.certificate = certificate.clone();
-            }
-        } else {
-            self.ordering = Some(ClientOrdering::new(
-                certificate.clone(),
-                agreement,
-                parsed.tick_hz,
-            ));
-            #[cfg(any(test, feature = "test-support"))]
-            if self.measured_good {
-                self.preset_uplink_measured_good();
-            }
-        }
+        self.join_ordering(certificate, agreement)?;
         let mut payload = vec![READY_REQUEST];
-        payload.extend_from_slice(&certificate);
+        payload.extend_from_slice(certificate);
         payload.extend_from_slice(&agreement);
         self.encode(CONTROL, &payload, out)
     }
@@ -693,6 +922,26 @@ impl ClientSession {
         self.encode(CONTROL, &payload, out)
     }
 
+    /// VERA: request zero advertises speed support and asks for status, with
+    /// rate 0. Positive IDs are monotonic per source for this match,
+    /// including across hop renewal, and ask for `frames_per_second`; a
+    /// retry keeps the exact ID and rate (README "Speed").
+    pub(super) fn control_ordering_speed(
+        &mut self,
+        request_id: u64,
+        frames_per_second: u16,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RelayError> {
+        if !self.ready || self.ordering.is_none() {
+            return Err(RelayError::Unregistered);
+        }
+        // `[9][request_id varint][frames_per_second u16]`.
+        let mut payload = vec![SPEED_REQUEST];
+        varint::write(request_id, &mut payload);
+        payload.extend_from_slice(&frames_per_second.to_le_bytes());
+        self.encode(CONTROL, &payload, out)
+    }
+
     pub(super) fn leave_ordering(&mut self, out: &mut Vec<u8>) -> Result<(), RelayError> {
         let Some(ordering) = self.ordering.as_ref() else {
             return Err(RelayError::Unregistered);
@@ -764,6 +1013,20 @@ impl ClientSession {
                 };
                 return Ok(read(&mut reader).unwrap_or(OrderEvent::Unrecognized));
             }
+            SPEED_STATUS_EVENT => {
+                let read = |reader: &mut Reader| -> Result<OrderEvent, RelayError> {
+                    Ok(OrderEvent::SpeedStatus {
+                        supported_sources: reader.u32()?,
+                        active_sources: reader.u32()?,
+                        request_id: reader.varint()?,
+                        refused: match reader.u8()? {
+                            0 => None,
+                            byte => Some(SpeedRefusal::from_byte(byte)?),
+                        },
+                    })
+                };
+                return Ok(read(&mut reader).unwrap_or(OrderEvent::Unrecognized));
+            }
             STATUS_EVENT => {
                 let watching = self.is_watching();
                 let read = |reader: &mut Reader| -> Result<OrderStatus, RelayError> {
@@ -778,13 +1041,16 @@ impl ClientSession {
                         feedback: crate::link::read_feedback(reader)?,
                         watch_sample: None,
                         silent_sources: 0,
+                        behind_sources: 0,
                     };
-                    // After the feedback, a watcher's sample or a player's
-                    // silent sources, each absent without one.
+                    // After the feedback, a watcher's sample, or a player's
+                    // silent sources and then the sources behind, each
+                    // absent without one.
                     if watching {
                         status.watch_sample = watch::read_sample(reader);
                     } else {
                         status.silent_sources = reader.u32().unwrap_or(0);
+                        status.behind_sources = reader.u32().unwrap_or(0);
                     }
                     Ok(status)
                 };
@@ -843,8 +1109,11 @@ impl ClientSession {
                     source: payload[22],
                 })
             }
+            // The session checks the rate against its certificate
+            // (`admits_rate`); any whole rate a certificate may reach parses.
             (RATE_EVENT, RATE_ENTRY_BYTES)
-                if FRAME_RATES.contains(&u16::from_le_bytes([payload[13], payload[14]]))
+                if (CONTINUOUS_FLOOR..=FRAME_RATES[0])
+                    .contains(&u16::from_le_bytes([payload[13], payload[14]]))
                     && (payload[15] < MAX_PEERS || payload[15] == u8::MAX) =>
             {
                 OrderEvent::Entry(OrderEntry::Rate {
@@ -852,6 +1121,18 @@ impl ClientSession {
                     frame: read_u32(payload, 9)?,
                     frames_per_second: u16::from_le_bytes([payload[13], payload[14]]),
                     source: (payload[15] != u8::MAX).then_some(payload[15]),
+                })
+            }
+            // The session checks the rate against its certificate.
+            (SPEED_EVENT, SPEED_ENTRY_BYTES)
+                if FRAME_RATES.contains(&u16::from_le_bytes([payload[13], payload[14]]))
+                    && payload[15] < MAX_PEERS =>
+            {
+                OrderEvent::Entry(OrderEntry::Speed {
+                    sequence: read_u64(payload, 1)?,
+                    frame: read_u32(payload, 9)?,
+                    frames_per_second: u16::from_le_bytes([payload[13], payload[14]]),
+                    source: payload[15],
                 })
             }
             (DESYNC_EVENT, DESYNC_ENTRY_BYTES)
@@ -1036,6 +1317,14 @@ struct PauseRequest {
     paused: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SpeedRequest {
+    id: u64,
+    frames_per_second: u16,
+    /// Why the relay left it unapplied; every reply to it repeats this.
+    refused: Option<SpeedRefusal>,
+}
+
 /// A player's latest pace report, with the frames it ran in its last second.
 #[derive(Clone, Copy)]
 struct PaceReport {
@@ -1044,9 +1333,202 @@ struct PaceReport {
     // The reporter's 90th-percentile tick cost; legacy reports carry none.
     tick_micros: Option<u32>,
     at_ms: u64,
+    // When its unbroken run of Behind reports began.
+    behind_since: Option<u64>,
+    // Frames run, time and tick cost at the latest sustained shortfall.
+    capacity: Option<(u16, u64, u32)>,
+    // When its unbroken run of behind or catching-up reports began.
+    lagging_since: Option<u64>,
+    // When its unbroken run of keeping-up reports began.
+    keeping_up_since: Option<u64>,
+    // VERA: every player is told it cannot keep up (README "Behind"): from a
+    // Behind report once its lagging run is `BEHIND_NOTICE_MS` old, across
+    // any gap in its reports, until it has kept up for `BEHIND_CLEAR_MS`.
+    named_behind: bool,
+    // Continuous pacing's hold on this player: the low point of what its
+    // reports say the clock may run for it (`PaceReport::evidence`), and
+    // when it was last confirmed...
+    low: Option<(u32, u64)>,
+    // ...the most frames it ran in a report since...
+    ran_since: u16,
+    // ...and how long the low point speaks alone before a raise.
+    raise_after_ms: u64,
 }
 
 impl PaceReport {
+    /// Record measured capacity only after a continuous shortfall at the
+    /// current clock rate. A missing or expired sample breaks the run.
+    /// `ceiling` is the fastest the clock runs (`Pace::ceiling`).
+    fn new(
+        previous: Option<Self>,
+        sample: crate::link::PaceSegment,
+        at_ms: u64,
+        rate: u16,
+        ceiling: u16,
+    ) -> Self {
+        let tick_micros = (sample.tick_micros != 0).then_some(sample.tick_micros);
+        let running_behind = sample.pace == OrderPace::Behind
+            && tick_micros.is_some()
+            && (1..rate).contains(&sample.frames_per_second);
+        // A run carries on only from a report this recent.
+        let recent = previous.filter(|p| at_ms.saturating_sub(p.at_ms) <= PACE_REPORT_MS);
+        let behind_since =
+            running_behind.then(|| recent.and_then(|p| p.behind_since).unwrap_or(at_ms));
+        let lagging_since = (sample.pace != OrderPace::KeepingUp && tick_micros.is_some())
+            .then(|| recent.and_then(|p| p.lagging_since).unwrap_or(at_ms));
+        let keeping_up_since = (sample.pace == OrderPace::KeepingUp)
+            .then(|| recent.and_then(|p| p.keeping_up_since).unwrap_or(at_ms));
+        let kept_up =
+            keeping_up_since.is_some_and(|since| at_ms.saturating_sub(since) >= BEHIND_CLEAR_MS);
+        let named_behind = !kept_up
+            && (previous.is_some_and(|p| p.named_behind)
+                || sample.pace == OrderPace::Behind
+                    && lagging_since
+                        .is_some_and(|since| at_ms.saturating_sub(since) >= BEHIND_NOTICE_MS));
+        let mut report = Self {
+            pace: sample.pace,
+            frames_per_second: sample.frames_per_second,
+            tick_micros,
+            at_ms,
+            behind_since,
+            capacity: previous.and_then(|p| p.capacity),
+            lagging_since,
+            keeping_up_since,
+            named_behind,
+            low: previous.and_then(|p| p.low),
+            ran_since: previous.map_or(0, |p| p.ran_since),
+            raise_after_ms: previous.map_or(RAISE_AFTER_MS, |p| p.raise_after_ms),
+        };
+        if report.measured_rate(rate).is_some() {
+            report.capacity = Some((sample.frames_per_second, at_ms, sample.tick_micros));
+        }
+        report.hold(previous, at_ms, ceiling);
+        report
+    }
+
+    /// Nine tenths of what the player actually ran once fresh samples show
+    /// a sustained shortfall. A rate change can end the shortfall.
+    fn measured_rate(&self, rate: u16) -> Option<u32> {
+        (self.frames_per_second < rate
+            && self
+                .behind_since
+                .is_some_and(|since| self.at_ms - since >= SUSTAINED_BEHIND_MS))
+        .then(|| u32::from(self.frames_per_second) * 9 / 10)
+    }
+
+    /// [`Self::sustainable_rate`], or less when what it ran says so.
+    fn holdable_rate(&self, rate: u16) -> u32 {
+        let sustainable = self.sustainable_rate();
+        self.measured_rate(rate)
+            .map_or(sustainable, |measured| measured.min(sustainable))
+    }
+
+    /// Whether what it ran while behind, within the longest raise wait and
+    /// with ticks no quicker by a tenth since, says it cannot hold `rate`.
+    /// Quicker ticks mean less to simulate, and its tick cost speaks again.
+    fn ran_below(&self, rate: u16, now_ms: u64) -> bool {
+        self.measured_capacity(now_ms)
+            .is_some_and(|ran| u32::from(ran) * 9 / 10 < u32::from(rate))
+    }
+
+    /// What it ran while behind, while that still speaks for it: within the
+    /// longest raise wait, with ticks no quicker by a tenth since.
+    fn measured_capacity(&self, now_ms: u64) -> Option<u16> {
+        self.fresh(self.capacity, now_ms)
+    }
+
+    /// A sample's frames run while it still speaks for this reporter:
+    /// within the longest raise wait, with ticks no quicker by a tenth since.
+    fn fresh(&self, sample: Option<(u16, u64, u32)>, now_ms: u64) -> Option<u16> {
+        let micros = self.tick_micros?;
+        let (ran, at, then) = sample?;
+        (now_ms.saturating_sub(at) < PACE_RAISE_MAX_MS
+            && u64::from(micros) * 10 > u64::from(then) * 9)
+            .then_some(ran)
+    }
+
+    /// What this report says continuous pacing may run the clock at for
+    /// this player: what its tick cost holds, and while frames wait on it
+    /// (it ran all it could) no more than `CONTINUOUS_HOLD_PERCENT` of what
+    /// it ran.
+    fn evidence(&self) -> u32 {
+        let sustainable = self.sustainable_rate();
+        if self.lagging() {
+            sustainable.min(u32::from(self.frames_per_second) * CONTINUOUS_HOLD_PERCENT / 100)
+        } else {
+            sustainable
+        }
+    }
+
+    /// Frames waited on it and it ran some: it ran all it could.
+    fn lagging(&self) -> bool {
+        self.pace != OrderPace::KeepingUp && self.frames_per_second > 0
+    }
+
+    /// Continuous pacing's hold: the clock runs for this player at the low
+    /// point of its evidence, one rule for every kind of it. A run of
+    /// lagging starts a new low point at what it shows and keeps its least
+    /// (a PC whose speed swings drains at its high ones); evidence
+    /// `CONTINUOUS_RAISE_MIN_PERCENT` under what the clock runs for it
+    /// (`Self::clock_estimate`), as a tick cost that jumps, is a new low
+    /// point too. A new low point after a raise failed it and doubles the
+    /// next wait, up to `RAISE_AFTER_MAX_MS`; one after a raise that held
+    /// `RAISE_HELD_MS` starts the wait over.
+    fn hold(&mut self, previous: Option<Self>, at_ms: u64, ceiling: u16) {
+        let evidence = self.evidence();
+        let fresh = previous.filter(|p| at_ms.saturating_sub(p.at_ms) <= PACE_REPORT_MS);
+        let starts_lagging = self.lagging() && fresh.is_none_or(|p| !p.lagging());
+        let Some((low, then)) = self.low else {
+            self.low = Some((evidence, at_ms));
+            return;
+        };
+        let running = previous.map_or(low, |p| p.clock_estimate(at_ms));
+        let new_low = starts_lagging
+            || u64::from(evidence) * 100
+                < u64::from(running) * u64::from(100 - CONTINUOUS_RAISE_MIN_PERCENT);
+        // Only a low point under the fastest the clock runs held it back,
+        // so only after one is there a raise to judge.
+        if new_low {
+            if low < u32::from(ceiling)
+                && let Some(held) = at_ms.saturating_sub(then).checked_sub(self.raise_after_ms)
+            {
+                self.raise_after_ms = if held >= RAISE_HELD_MS {
+                    RAISE_AFTER_MS
+                } else {
+                    (self.raise_after_ms * 2).min(RAISE_AFTER_MAX_MS)
+                };
+            }
+            self.low = Some((evidence, at_ms));
+            self.ran_since = 0;
+        } else if self.lagging() {
+            self.low = Some((low.min(evidence), at_ms));
+            self.ran_since = 0;
+        } else {
+            self.ran_since = self.ran_since.max(self.frames_per_second);
+        }
+    }
+
+    /// The rate continuous pacing may run the clock at for this player: its
+    /// low point (`Self::hold`) until it has kept up for its raise wait
+    /// since it was last confirmed, then more: what it has run since (a
+    /// hitch drained at once shows it runs far more), or the low point grown
+    /// by `RAISE_PERCENT` once for each whole wait it has kept up. A report
+    /// whose evidence is under it ends the raise (`Self::hold`).
+    fn clock_estimate(&self, now_ms: u64) -> u32 {
+        let Some((low, at)) = self.low else {
+            return self.sustainable_rate();
+        };
+        let raises = now_ms.saturating_sub(at) / self.raise_after_ms.max(1);
+        if raises == 0 {
+            return low;
+        }
+        let grown = (0..raises.min(64)).fold(u64::from(low), |held, _| {
+            held + (held * u64::from(RAISE_PERCENT)).div_ceil(100)
+        });
+        let ran = u64::from(self.ran_since) * u64::from(CONTINUOUS_HOLD_PERCENT) / 100;
+        grown.max(ran).min(u64::from(u32::MAX)) as u32
+    }
+
     /// The fastest rate this reporter can hold while it keeps
     /// `100 - SUSTAIN_PERCENT` percent of each second for everything else
     /// (drawing, catching up); legacy reports: nine tenths of what it ran,
@@ -1064,13 +1546,54 @@ struct Source {
     principal: Option<([u8; 16], u64)>,
     last_batch: Option<(u64, u32, Vec<u8>)>,
     pending: usize,
-    leave_packets: RateBudget,
     pause_supported: bool,
     pause_request: Option<PauseRequest>,
+    // VERA: it reads Speed entries, and the time its last speed change was
+    // appended (`SPEED_COOLDOWN_MS`).
+    speed_supported: bool,
+    speed_request: Option<SpeedRequest>,
+    speed_changed_at: Option<u64>,
     // Also its capability: a source that reported reads rate markers.
     pace: Option<PaceReport>,
-    // Last authenticated packet from this source, keepalives included.
+    // Coordinator only: last pace packet sequence and reported age at the follower.
+    forwarded_pace: (u64, u32),
+    // How far behind the head its sampled checksums say it runs.
+    backlog: Backlog,
+    // Last packet from this source that passed authentication and its rate
+    // limits, keepalives included, or the latest a federated relay reported.
     heard_ms: u64,
+}
+
+/// How far a source runs behind the stream head, from its sampled checksums
+/// (`CHECKSUM_INTERVAL`): a client reports frame F's checksum once it has
+/// run F, so the head's frame when the report arrives, less F, is the frames
+/// waiting on it plus the turn, the path and any forwarding. The least such
+/// gap while it kept up is that part; the rest is its backlog. Continuous
+/// pacing sizes a slowdown by it.
+#[derive(Default, Clone)]
+struct Backlog {
+    // The latest gap and when it arrived.
+    latest: Option<(u32, u64)>,
+    // The least gap reported while its pace report said it kept up.
+    baseline: Option<u32>,
+}
+
+impl Backlog {
+    fn note(&mut self, gap: u32, now_ms: u64, keeping_up: bool) {
+        if keeping_up {
+            self.baseline = Some(self.baseline.map_or(gap, |least| least.min(gap)));
+        }
+        self.latest = Some((gap, now_ms));
+    }
+
+    /// Frames waiting on it at its latest report no older than
+    /// `PACE_REPORT_MS`; `turn` stands in for the baseline before one.
+    fn frames(&self, now_ms: u64, turn: u32) -> Option<u32> {
+        let (gap, _) = self
+            .latest
+            .filter(|&(_, at)| now_ms.saturating_sub(at) <= PACE_REPORT_MS)?;
+        Some(gap.saturating_sub(self.baseline.unwrap_or(turn)))
+    }
 }
 
 impl Source {
@@ -1094,9 +1617,13 @@ impl Source {
 /// The sealing clock's slowdown for players whose PCs cannot keep up. This
 /// is a relay adaptation of native lockstep, where every match runs as slow
 /// as its slowest player (ProcessNetwork 0x00647BF4..0x00647E6D, TIMING):
-/// here it slows at most two Game Speed rows and tries to speed up again.
+/// here it slows at most two Game Speed rows, or by whole rates under
+/// continuous pacing, and tries to speed up again.
 struct Pace {
     rate: u16,
+    // VERA: the fastest the clock runs, the game speed a player last set
+    // (README "Speed"); the certificate's rate until one does.
+    ceiling: u16,
     // The last rate change's frame and due time, in milliseconds from the
     // match start. A pause or a follower's clock correction moves both together.
     anchor: Option<(u32, u64)>,
@@ -1104,10 +1631,11 @@ struct Pace {
     raise_wait: u64,
     // When a player last reported being behind or catching up.
     lagging_at: u64,
-    // Slowdowns and raises the server has not yet counted for its journal
-    // report.
+    // Slowdowns, raises and players' speed changes the server has not yet
+    // counted for its journal report.
     slowdowns: u32,
     raises: u32,
+    speed_changes: u32,
     // Federated: the coordinator's rate changes for frames after these,
     // `(frame, rate, source)`, in order, each until its due time passes. A
     // healed link can deliver several at once.
@@ -1127,10 +1655,22 @@ impl Pace {
         self.lagging_at = self.lagging_at.saturating_add(paused_for);
     }
 
+    /// Notes a player behind or catching up, and returns the last change's
+    /// due time once `step_ms` have passed since it.
+    fn step_due(&mut self, lagging: bool, now_ms: u64, start_ms: u64, step_ms: u64) -> Option<u64> {
+        if lagging {
+            self.lagging_at = now_ms;
+        }
+        let changed_at = self.anchor_at(start_ms).map_or(0, |(_, at)| at);
+        (self.anchor.is_none() || now_ms.saturating_sub(changed_at) >= step_ms)
+            .then_some(changed_at)
+    }
+
     /// Move the rate changes not yet counted into the journal report's counts.
     fn count_changes(&mut self, counts: &mut crate::OrderingCounts) {
         counts.slowdowns += u64::from(std::mem::take(&mut self.slowdowns));
         counts.raises += u64::from(std::mem::take(&mut self.raises));
+        counts.speed_changes += u64::from(std::mem::take(&mut self.speed_changes));
     }
 }
 
@@ -1242,12 +1782,14 @@ impl OrderingRoom {
             pause_epoch: 0,
             pace: Pace {
                 rate: certificate.tick_hz,
+                ceiling: certificate.tick_hz,
                 anchor: None,
                 raised_at: None,
                 raise_wait: PACE_RAISE_MS,
                 lagging_at: 0,
                 slowdowns: 0,
                 raises: 0,
+                speed_changes: 0,
                 scheduled: VecDeque::new(),
             },
             head: 0,
@@ -1282,8 +1824,9 @@ impl OrderingRoom {
         counts.start_mismatches += u64::from(std::mem::take(&mut self.mismatch_uncounted));
     }
 
-    /// Any authenticated packet keeps a source's place; a newer admission of
-    /// another principal for the same source does not.
+    /// Any packet that passed authentication and the rate limits keeps a
+    /// source's place; a newer admission of another principal for the same
+    /// source does not.
     pub(super) fn heard(&mut self, source: u8, principal: ([u8; 16], u64), now_ms: u64) {
         if let Some(state) = self.sources.get_mut(usize::from(source))
             && state.admits(principal)
@@ -1440,80 +1983,116 @@ impl OrderingRoom {
     /// A reader's pace segment (spec §3.2), the latest report wins; a zero
     /// tick cost is none.
     fn report_pace(&mut self, source: u8, report: crate::link::PaceSegment, now_ms: u64) {
-        self.sources[usize::from(source)].pace = Some(PaceReport {
-            pace: report.pace,
-            frames_per_second: report.frames_per_second,
-            tick_micros: (report.tick_micros != 0).then_some(report.tick_micros),
-            at_ms: now_ms,
-        });
+        let slot = &mut self.sources[usize::from(source)].pace;
+        if slot.is_none_or(|previous| now_ms >= previous.at_ms) {
+            *slot = Some(PaceReport::new(
+                *slot,
+                report,
+                now_ms,
+                self.pace.rate,
+                self.pace.ceiling,
+            ));
+        }
     }
 
-    /// Slows the clock while a player reports it cannot keep up: to the
-    /// fastest paced rate at most nine tenths of what it ran, at least one
-    /// row slower, at most two. Catch-up skips drawing, so what it ran
-    /// overstates what it keeps up with, and the margin drains the frames
-    /// waiting on it. Once nobody has been behind or catching up for the
-    /// raise wait it tries one row faster. Every active source must have
-    /// reported, so no client meets a marker it cannot read. Each change is a
-    /// marker after the head's frame end; later frames are due at the new
-    /// rate from its append time.
+    /// Changes the clock's rate when players' reports call for it: in Game
+    /// Speed rows ([`Self::row_change`]), or by whole rates under continuous
+    /// pacing ([`Self::continuous_change`]). Pacing switched off or a
+    /// federated change still scheduled keeps the rate. A `VO1C` member may
+    /// read no rate marker, so under `VO1C` the rate also stays until every
+    /// active source has reported; under `VO2C` every member reads them. Each
+    /// change is a marker after the head's frame end; later frames are due at
+    /// the new rate from its append time.
     fn adjust_pace(&mut self, now_ms: u64, start_ms: u64, federated: bool) {
-        if self.certificate.pacing == CertificatePacing::Off || !self.pace.scheduled.is_empty() {
+        if self.certificate.pacing == CertificatePacing::Off
+            || !self.pace.scheduled.is_empty()
+            || (self.certificate.pacing == CertificatePacing::Legacy
+                && self.active_paces().any(|(_, report)| report.is_none()))
+        {
             return;
         }
-        let rates = paced_rates(self.certificate.tick_hz);
-        let step = rates
+        let change = if self.certificate.pacing == CertificatePacing::Continuous {
+            self.continuous_change(now_ms, start_ms)
+        } else {
+            self.row_change(now_ms, start_ms)
+        };
+        if let Some((rate, source)) = change {
+            self.change_rate(rate, source, now_ms, start_ms, federated);
+        }
+    }
+
+    /// Each active source with its latest pace report, if it sent one.
+    fn active_paces(&self) -> impl Iterator<Item = (u8, Option<PaceReport>)> {
+        self.sources
             .iter()
-            .position(|&rate| rate == self.pace.rate)
-            .expect("the clock runs at a paced rate");
-        // The slowest sustainable rate among Behind reporters that cannot
-        // hold the current one, and whether a reporter could not hold the
-        // next faster rate.
+            .enumerate()
+            .filter(|&(index, _)| self.active & (1 << index) != 0)
+            .map(|(index, source)| (index as u8, source.pace))
+    }
+
+    /// Active sources' reports at most `PACE_REPORT_MS` old.
+    fn fresh_paces(&self, now_ms: u64) -> impl Iterator<Item = (u8, PaceReport)> {
+        self.active_paces().filter_map(move |(source, report)| {
+            report
+                .filter(|report| now_ms.saturating_sub(report.at_ms) <= PACE_REPORT_MS)
+                .map(|report| (source, report))
+        })
+    }
+
+    /// The player both pacing modes slow for: the slowest Behind reporter
+    /// whose simulation cannot hold the clock's rate, as its holdable rate,
+    /// the frames it ran and its source. Also whether any reporter that
+    /// cannot hold the rate is behind or catching up.
+    fn slowest_behind(&self, now_ms: u64) -> (Option<(u32, u16, u8)>, bool) {
+        let rate = self.pace.rate;
         let mut slowest: Option<(u32, u16, u8)> = None;
         let mut lagging = false;
-        let mut raise_blocked = false;
-        for (index, source) in self.sources.iter().enumerate() {
-            if self.active & (1 << index) == 0 {
-                continue;
-            }
-            let Some(report) = source.pace else {
-                // A VO1C member may read no rate marker; under VO2C every
-                // member reads them.
-                if self.certificate.pacing == CertificatePacing::Legacy {
-                    return;
-                }
-                continue;
-            };
-            if now_ms.saturating_sub(report.at_ms) > PACE_REPORT_MS {
-                continue;
-            }
-            let sustainable = report.sustainable_rate();
+        for (source, report) in self.fresh_paces(now_ms) {
+            let sustainable = report.holdable_rate(rate);
             // A tick-cost reporter that holds the current rate is only
             // drawing slowly: its own catch-up recovers it, and it neither
-            // slows the clock nor holds back a raise.
-            let simulation_bound =
-                report.tick_micros.is_none() || sustainable < u32::from(self.pace.rate);
+            // slows the clock nor holds back a raise. Unless it stays behind
+            // running fewer frames than the clock: then what it ran is what
+            // it holds (`PaceReport::measured_rate`).
+            let simulation_bound = report.tick_micros.is_none() || sustainable < u32::from(rate);
             lagging |= report.pace != OrderPace::KeepingUp && simulation_bound;
             // Ties keep the slowest that actually ran, as legacy reports did.
             let slowness = (sustainable, report.frames_per_second);
             if report.pace == OrderPace::Behind
                 && simulation_bound
-                && slowest.is_none_or(|(rate, ran, _)| slowness < (rate, ran))
+                && slowest.is_none_or(|(held, ran, _)| slowness < (held, ran))
             {
-                slowest = Some((sustainable, report.frames_per_second, index as u8));
+                slowest = Some((sustainable, report.frames_per_second, source));
             }
-            raise_blocked |= report.tick_micros.is_some()
-                && step > 0
-                && sustainable < u32::from(rates[step - 1]);
         }
-        if lagging {
-            self.pace.lagging_at = now_ms;
-        }
-        let changed_at = self.pace.anchor_at(start_ms).map_or(0, |(_, at)| at);
-        if self.pace.anchor.is_some() && now_ms.saturating_sub(changed_at) < PACE_STEP_MS {
-            return;
-        }
-        let (rate, source) = match slowest {
+        (slowest, lagging)
+    }
+
+    /// [`Self::adjust_pace`] in Game Speed rows: the rate and the source that
+    /// slowed it (255 for a raise) of the change due now, if any. A player
+    /// behind slows the clock to the fastest paced rate it holds
+    /// (`PaceReport::holdable_rate`), at least one row slower, at most two
+    /// below the game speed players set (the certificate's until one does).
+    /// Once nobody has been behind or catching up for the raise wait, and
+    /// every tick-cost reporter holds the next faster row, the clock tries
+    /// that row.
+    fn row_change(&mut self, now_ms: u64, start_ms: u64) -> Option<(u16, u8)> {
+        let rates = paced_rates(self.pace.ceiling);
+        let step = rates
+            .iter()
+            .position(|&rate| rate == self.pace.rate)
+            .expect("the clock runs at a paced rate");
+        let (slowest, lagging) = self.slowest_behind(now_ms);
+        let raise_blocked = step > 0
+            && self.fresh_paces(now_ms).any(|(_, report)| {
+                report.tick_micros.is_some()
+                    && (report.holdable_rate(self.pace.rate) < u32::from(rates[step - 1])
+                        || report.ran_below(rates[step - 1], now_ms))
+            });
+        let changed_at = self
+            .pace
+            .step_due(lagging, now_ms, start_ms, PACE_STEP_MS)?;
+        Some(match slowest {
             Some((sustainable, _, source)) if step + 1 < rates.len() => (
                 rates[step + 1..]
                     .iter()
@@ -1529,8 +2108,73 @@ impl OrderingRoom {
             {
                 (rates[step - 1], u8::MAX)
             }
-            _ => return,
-        };
+            _ => return None,
+        })
+    }
+
+    /// [`Self::adjust_pace`] under continuous pacing: one loop on what each
+    /// player runs and what waits on it, with no rule for any one case.
+    ///
+    /// Each fresh reporter wants the clock at its estimate
+    /// (`PaceReport::clock_estimate`: the low point of what its reports say
+    /// it runs, raised a step after each wait it keeps up, a wait that grows
+    /// each time a raise fails)
+    /// less its backlog (`Backlog`) over `DRAIN_MS`, at most `DRAIN_PERCENT`
+    /// of the estimate. The clock moves towards the
+    /// least of these a step at a time (`CONTINUOUS_STEP_MS`), and only when
+    /// it is `CONTINUOUS_CHANGE_MIN_PERCENT` away: down at most
+    /// `CONTINUOUS_STEP_DOWN_PERCENT`, up all the way and at most
+    /// `CONTINUOUS_STEP_PERCENT`, between `CONTINUOUS_FLOOR` and the game
+    /// speed players set (the certificate's rate until one does). A player
+    /// whose backlog stands is measured again while it lags and pulls the
+    /// target under what it runs, so no margin leaves anyone behind for good;
+    /// one that keeps up is raised a step at a time, each after it held the
+    /// last.
+    fn continuous_change(&mut self, now_ms: u64, start_ms: u64) -> Option<(u16, u8)> {
+        let (ceiling, rate) = (u32::from(self.pace.ceiling), u32::from(self.pace.rate));
+        let floor = u32::from(CONTINUOUS_FLOOR).min(ceiling);
+        let turn = turn_frames(self.pace.rate);
+        let mut lagging = false;
+        let mut target = (ceiling, u8::MAX);
+        for (source, report) in self.fresh_paces(now_ms) {
+            lagging |= report.pace != OrderPace::KeepingUp;
+            let estimate = report.clock_estimate(now_ms);
+            let waiting = report
+                .lagging_since
+                .and(
+                    self.sources[usize::from(source)]
+                        .backlog
+                        .frames(now_ms, turn),
+                )
+                .map_or(0, u64::from);
+            let drain = (waiting * 1000 / DRAIN_MS)
+                .min(u64::from(estimate) * u64::from(DRAIN_PERCENT) / 100)
+                as u32;
+            let wanted = estimate.saturating_sub(drain);
+            if wanted < target.0 {
+                target = (wanted, source);
+            }
+        }
+        self.pace
+            .step_due(lagging, now_ms, start_ms, CONTINUOUS_STEP_MS)?;
+        let (wanted, source) = (target.0.clamp(floor, ceiling), target.1);
+        let most = (rate * CONTINUOUS_STEP_PERCENT / 100).max(1);
+        let least = (rate * CONTINUOUS_CHANGE_MIN_PERCENT).div_ceil(100).max(1);
+        if wanted + least <= rate || (wanted < rate && wanted == floor) {
+            let down = (rate * CONTINUOUS_STEP_DOWN_PERCENT / 100).max(1);
+            Some(((rate - down).max(wanted) as u16, source))
+        } else if wanted >= rate + least {
+            // All the way, at most a quarter: Age of Empires' clock "would
+            // slowly settle back" (Bettner and Terrano, 2001).
+            Some(((rate + (wanted - rate).min(most)) as u16, u8::MAX))
+        } else {
+            None
+        }
+    }
+
+    /// Appends the rate change [`Self::adjust_pace`] chose: `source` slowed
+    /// the clock, or 255 raised it.
+    fn change_rate(&mut self, rate: u16, source: u8, now_ms: u64, start_ms: u64, federated: bool) {
         if let Some(journal) = self.journal.as_mut()
             && !journal.reserve_entries(&[RATE_ENTRY_BYTES])
         {
@@ -1709,6 +2353,147 @@ impl OrderingRoom {
         Ok(self.pause_status(source))
     }
 
+    /// VERA: the sources whose games read Speed entries. A federated room
+    /// never changes speed, as it never pauses.
+    fn supported_speed_sources(&self) -> u32 {
+        if self.federated() {
+            return 0;
+        }
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| source.speed_supported)
+            .fold(0, |mask, (index, _)| mask | (1 << index))
+    }
+
+    /// `[16][supported u32][active u32][request_id varint][refused u8]`
+    /// (README "Speed"): the last request the relay holds from `source`, and
+    /// why it was refused (0 when it was not).
+    fn speed_status(&self, source: u8) -> Vec<Vec<u8>> {
+        let mut payload = vec![SPEED_STATUS_EVENT];
+        payload.extend_from_slice(&self.supported_speed_sources().to_le_bytes());
+        payload.extend_from_slice(&self.active.to_le_bytes());
+        let request = self
+            .sources
+            .get(usize::from(source))
+            .and_then(|source| source.speed_request);
+        varint::write(request.map_or(0, |request| request.id), &mut payload);
+        payload.push(
+            request
+                .and_then(|request| request.refused)
+                .map_or(0, |refused| refused as u8),
+        );
+        vec![payload]
+    }
+
+    /// VERA: a player sets the match's game speed, as gamemd's GAMESPEED
+    /// event does for every player (`EventClass::Execute` type 13,
+    /// `0x004C794B`), here on the relay's clock (README "Speed"). A Speed
+    /// entry after the head's frame end names the player; from then on the
+    /// clock seals at that rate, and pacing slows it as before but raises it
+    /// no faster. It needs every active source's support, a started match
+    /// short of its last frame, one of [`FRAME_RATES`] no faster than the
+    /// certificate's, no pause, and the asker's last change
+    /// `SPEED_COOLDOWN_MS` ago; otherwise the status says which was missing.
+    /// The current speed changes nothing and is no refusal.
+    fn control_speed(
+        &mut self,
+        ticket: Ticket,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<Vec<u8>>, RelayError> {
+        // `[9][request_id varint][frames_per_second u16]`, rate 0 with ID 0.
+        let mut reader = Reader(&payload[1..]);
+        let (id, frames_per_second) = (reader.varint()?, reader.u16()?);
+        if !reader.is_empty() || (id == 0) != (frames_per_second == 0) {
+            return Err(RelayError::Malformed);
+        }
+        self.authenticate_reader(ticket)?;
+        if self.storage_failed {
+            return Ok(error(OrderError::StorageUnavailable, self.next_seq));
+        }
+        let source = ticket.source;
+        if self.active & (1 << source) == 0 {
+            return Ok(error(OrderError::Inactive, 0));
+        }
+        // What the room lacks for a change, read before the asker's state is
+        // borrowed; a probe (ID 0) returns before it uses them.
+        let final_frame = (MAX_MATCH_SECONDS * u64::from(self.certificate.tick_hz)) as u32;
+        let start = self.starts_at.filter(|&start| start <= now_ms);
+        let unavailable = start.is_none()
+            || self.supported_speed_sources() & self.active != self.active
+            || self.head >= final_frame
+            || !FRAME_RATES.contains(&frames_per_second)
+            || frames_per_second > self.certificate.tick_hz;
+        let paused = self.paused_at.is_some();
+        let Some(state) = self.sources.get_mut(usize::from(source)) else {
+            return Ok(error(OrderError::Inactive, 0));
+        };
+        if id == 0 {
+            state.speed_supported = true;
+            return Ok(self.speed_status(source));
+        }
+        if let Some(previous) = state.speed_request {
+            if id == previous.id && frames_per_second != previous.frames_per_second {
+                return Ok(error(OrderError::ModifiedRetry, previous.id));
+            }
+            if id <= previous.id {
+                return Ok(self.speed_status(source));
+            }
+        }
+        let cooling = state
+            .speed_changed_at
+            .is_some_and(|at| now_ms.saturating_sub(at) < SPEED_COOLDOWN_MS);
+        let refused = if unavailable {
+            Some(SpeedRefusal::Unavailable)
+        } else if paused {
+            Some(SpeedRefusal::Paused)
+        } else if cooling {
+            Some(SpeedRefusal::Cooldown)
+        } else {
+            None
+        };
+        // Held before anything else, so that a retry of the same request is
+        // answered alike.
+        state.speed_request = Some(SpeedRequest {
+            id,
+            frames_per_second,
+            refused,
+        });
+        let Some(start) = start.filter(|_| refused.is_none()) else {
+            return Ok(self.speed_status(source));
+        };
+        if frames_per_second == self.pace.ceiling {
+            return Ok(self.speed_status(source));
+        }
+        if let Some(journal) = self.journal.as_mut()
+            && !journal.reserve_entries(&[SPEED_ENTRY_BYTES])
+        {
+            // Its retries get the status, which says it was not applied.
+            if let Some(request) = &mut state.speed_request {
+                request.refused = Some(SpeedRefusal::Unavailable);
+            }
+            return Ok(error(OrderError::Backpressure, id));
+        }
+        let mut tail = frames_per_second.to_le_bytes().to_vec();
+        tail.push(source);
+        let record = Self::encoded_entry(self.next_seq, self.head, SPEED_EVENT, &tail);
+        if !self.append_records(self.head, vec![record]) {
+            return Ok(error(OrderError::StorageUnavailable, self.next_seq));
+        }
+        // Later frames are due at the new rate from now, as after a rate
+        // change, and pacing waits a step before it changes the rate again.
+        let pace = &mut self.pace;
+        pace.ceiling = frames_per_second;
+        pace.rate = frames_per_second;
+        pace.anchor = Some((self.head, now_ms.saturating_sub(start)));
+        pace.speed_changes += 1;
+        if let Some(state) = self.sources.get_mut(usize::from(source)) {
+            state.speed_changed_at = Some(now_ms);
+        }
+        Ok(self.speed_status(source))
+    }
+
     fn depart(&mut self, source: u8, now_ms: u64) {
         let bit = 1 << source;
         if self.active & bit == 0 {
@@ -1867,6 +2652,37 @@ impl OrderingRoom {
             .fold(0, |mask, source| mask | 1 << source)
     }
 
+    /// VERA: active sources homed here whose own reports name them as unable
+    /// to keep up (README "Behind").
+    pub(super) fn local_behind(&self) -> u32 {
+        (0..MAX_PEERS)
+            .filter(|&source| {
+                self.active & self.local & (1 << source) != 0
+                    && self
+                        .sources
+                        .get(usize::from(source))
+                        .is_some_and(|state| state.pace.is_some_and(|report| report.named_behind))
+            })
+            .fold(0, |mask, source| mask | 1 << source)
+    }
+
+    /// VERA: the players a player's STATUS names (README "Silence" and
+    /// "Behind"). This relay names its own players behind by their reports,
+    /// and another relay's as that relay reports them; a silent player only
+    /// as silent.
+    pub(super) fn status_names(
+        &self,
+        federation: Option<&federation::Federation>,
+        now_ms: u64,
+    ) -> StatusNames {
+        let silent = self.silent_sources(federation, now_ms);
+        let reported = federation.map_or(0, federation::Federation::reported_behind);
+        StatusNames {
+            silent,
+            behind: (self.local_behind() | reported) & self.active & !silent,
+        }
+    }
+
     /// When this relay last heard each active source homed here, as
     /// `[source][LE age u32]` entries for the other relays of the match.
     pub(super) fn local_silence(&self, now_ms: u64) -> Vec<u8> {
@@ -1901,7 +2717,7 @@ impl OrderingRoom {
         } else if source == CONTROL_SOURCE {
             // The coordinator's rate change.
             let rate = u16::from_le_bytes([opaque[0], opaque[1]]);
-            if !paced_rates(self.certificate.tick_hz).contains(&rate) {
+            if !admits_rate(self.certificate.tick_hz, self.certificate.pacing, rate) {
                 self.storage_failed = true;
                 return;
             }
@@ -1938,6 +2754,7 @@ impl OrderingRoom {
         ticket: Ticket,
         samples: &[(u32, u32)],
         federation: Option<&federation::Federation>,
+        now_ms: u64,
     ) {
         for &(frame, checksum) in samples {
             match federation {
@@ -1949,7 +2766,13 @@ impl OrderingRoom {
                             .push((ticket.source, frame, checksum));
                     }
                 }
-                _ => self.record_checksum(ticket.source, frame, checksum, federation.is_some()),
+                _ => self.record_checksum(
+                    ticket.source,
+                    frame,
+                    checksum,
+                    federation.is_some(),
+                    now_ms,
+                ),
             }
         }
     }
@@ -1974,7 +2797,16 @@ impl OrderingRoom {
         frame: u32,
         checksum: u32,
         federated: bool,
+        now_ms: u64,
     ) {
+        if self.reportable_checksum_frame(frame) && self.active & (1 << source) != 0 {
+            let slot = &mut self.sources[usize::from(source)];
+            let keeping_up = slot
+                .pace
+                .is_some_and(|report| report.pace == OrderPace::KeepingUp);
+            slot.backlog
+                .note(self.head.saturating_sub(frame), now_ms, keeping_up);
+        }
         if self.desync_found
             || self.storage_failed
             || self.finished_at.is_some()
@@ -2473,10 +3305,6 @@ impl RelayServer {
                 }
                 let source = &mut ordering.sources[usize::from(message.ticket.source)];
                 source.bind((message.ticket.player, message.ticket.generation))?;
-                if !source.leave_packets.permits(now, 1, 8) {
-                    return Err(RelayError::RateLimited);
-                }
-                source.leave_packets.charge(now, 1);
                 // A failed archive keeps its files for inspection, but still
                 // records the departure in memory and acknowledges it: the
                 // client may join no other match until it does.
@@ -2565,7 +3393,7 @@ impl RelayServer {
 
     /// Driven by the server clock even when no datagram arrives.
     pub fn advance_clock(&mut self, now_ms: u64, now: u64) {
-        self.prune(now);
+        self.prune(now, now_ms);
         let mut total = self.ordering_memory();
         let mut rooms: Vec<_> = self.rooms.keys().copied().collect();
         rooms.sort_unstable();
@@ -2654,7 +3482,7 @@ impl RelayServer {
                 }
             }
             room.ordering = None;
-            if room.peers.is_empty() {
+            if room.vacant() {
                 self.rooms.remove(&id);
             }
         }
@@ -2734,8 +3562,22 @@ impl RelayServer {
         if payload.first() == Some(&crate::link::UPLINK_REQUEST) {
             return self.ordering_uplink(message, now, now_ms);
         }
-        if payload.first() == Some(&PAUSE_REQUEST) {
-            if !self.reserve_ordering(2 * (PAUSE_ENTRY_BYTES + ENTRY_OVERHEAD)) {
+        // Pause and speed requests: what each may append, and its control.
+        type Control =
+            fn(&mut OrderingRoom, Ticket, &[u8], u64) -> Result<Vec<Vec<u8>>, RelayError>;
+        let control: Option<(usize, Control)> = match payload.first() {
+            Some(&PAUSE_REQUEST) => Some((
+                2 * (PAUSE_ENTRY_BYTES + ENTRY_OVERHEAD),
+                OrderingRoom::control_pause,
+            )),
+            Some(&SPEED_REQUEST) => Some((
+                SPEED_ENTRY_BYTES + ENTRY_OVERHEAD,
+                OrderingRoom::control_speed,
+            )),
+            _ => None,
+        };
+        if let Some((appended, control)) = control {
+            if !self.reserve_ordering(appended) {
                 return self.ordering_reply(
                     message.ticket,
                     error(OrderError::Backpressure, 0),
@@ -2749,7 +3591,7 @@ impl RelayServer {
                 .get_mut(&message.ticket.room)
                 .ok_or(RelayError::Unregistered)?;
             let replies = match room.ordering.as_mut() {
-                Some(ordering) => ordering.control_pause(message.ticket, payload, now_ms)?,
+                Some(ordering) => control(ordering, message.ticket, payload, now_ms)?,
                 None => error(OrderError::NotConfigured, 0),
             };
             return self.ordering_reply(
@@ -2854,9 +3696,7 @@ impl RelayServer {
                 for peer in &room.peers {
                     if let Some(source) = ordering.sources.get_mut(usize::from(peer.ticket.source))
                     {
-                        source.heard_ms = now_ms.saturating_sub(
-                            now.saturating_sub(peer.last_seen).saturating_mul(1000),
-                        );
+                        source.heard_ms = peer.link.last_heard_ms;
                     }
                 }
                 ordering
@@ -3056,7 +3896,7 @@ impl RelayServer {
             }
         }
         if !uplink.checksums.is_empty() {
-            ordering.report_checksums(ticket, &uplink.checksums, room.federation.as_ref());
+            ordering.report_checksums(ticket, &uplink.checksums, room.federation.as_ref(), now_ms);
             ordering.count_changes(&mut self.ordering_counts);
         }
         if let Some(report) = uplink.pace {
@@ -3088,8 +3928,9 @@ impl RelayServer {
 
     /// Sends `replies` on `ticket`'s hop under every rate budget. STATUS and
     /// ACK get the hop feedback tail as they are encoded (spec §4.1), and a
-    /// STATUS then the silent sources if any (README "Silence"); PACKs are
-    /// logged as `pack_kind`, everything else as non-PACK (spec §4.2).
+    /// STATUS then the players it names, if any (README "Silence" and
+    /// "Behind"); PACKs are logged as `pack_kind`, everything else as
+    /// non-PACK (spec §4.2).
     fn ordering_reply(
         &mut self,
         ticket: Ticket,
@@ -3102,15 +3943,18 @@ impl RelayServer {
             && let Some(peer) = room.peers.iter().find(|peer| peer.ticket == ticket)
         {
             let feedback = peer.link.feedback(now_ms);
-            let silent = room.ordering.as_ref().map_or(0, |ordering| {
-                ordering.silent_sources(room.federation.as_ref(), now_ms)
-            });
+            let names = room
+                .ordering
+                .as_ref()
+                .map(|ordering| ordering.status_names(room.federation.as_ref(), now_ms));
             for reply in &mut replies {
                 if matches!(reply.first(), Some(&STATUS_EVENT | &ACK_EVENT)) {
                     crate::link::append_feedback(reply, feedback);
                 }
-                if reply.first() == Some(&STATUS_EVENT) && silent != 0 {
-                    reply.extend_from_slice(&silent.to_le_bytes());
+                if reply.first() == Some(&STATUS_EVENT)
+                    && let Some(names) = names
+                {
+                    names.append(reply);
                 }
             }
         }
