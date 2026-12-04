@@ -189,6 +189,36 @@ impl HiddenRun {
         }
     }
 
+    /// Wait for the frame this run just presented to finish on the device.
+    ///
+    /// A capture advances its next exact step from the frame loop, and the
+    /// software renderer in a container answers frames far faster than it
+    /// finishes them. Only the frames it reads back wait for their submission
+    /// ([`crate::render::frame_readback::PendingTextureReadback::finish`]), so
+    /// without this wait the frames it submits and does not read back pile up
+    /// in the driver's queue and its memory grows with every step.
+    pub(crate) fn wait_for_presented_frame(
+        &self,
+        device: &wgpu::Device,
+        submission_index: wgpu::SubmissionIndex,
+    ) -> Result<()> {
+        match self {
+            Self::Capture(_) => device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission_index),
+                    timeout: Some(Duration::from_secs(60)),
+                })
+                .map(|_| ())
+                .map_err(anyhow::Error::from),
+            // A map picture renders one frame and reads it back: nothing
+            // steps behind it, so it has no queue to hold back.
+            Self::Picture(_) => Ok(()),
+            // Not measured: the replay video run is left as it was.
+            #[cfg(feature = "video")]
+            Self::ReplayVideo(_) => Ok(()),
+        }
+    }
+
     /// Take the frame read back; true once the run is over.
     pub(crate) fn complete_after_readback(
         &mut self,
