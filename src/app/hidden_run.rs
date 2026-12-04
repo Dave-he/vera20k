@@ -137,6 +137,29 @@ impl HiddenRun {
         }
     }
 
+    /// Wait for the frame this run just presented to finish on the device.
+    ///
+    /// A capture advances its next exact step from the frame loop, and the
+    /// software renderer in a container answers frames far faster than it
+    /// finishes them. Without this wait the submitted frames pile up in the
+    /// driver's queue and its memory grows with every step.
+    pub(crate) fn wait_for_presented_frame(
+        &self,
+        device: &wgpu::Device,
+        submission_index: wgpu::SubmissionIndex,
+    ) -> Result<()> {
+        match self {
+            Self::Capture(_) => device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission_index),
+                    timeout: Some(Duration::from_secs(60)),
+                })
+                .map(|_| ())
+                .map_err(anyhow::Error::from),
+            Self::Picture(_) => Ok(()),
+        }
+    }
+
     pub(crate) fn next_wake_deadline(&self) -> Instant {
         match self {
             Self::Capture(session) => session.next_wake_deadline(),

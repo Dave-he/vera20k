@@ -1840,6 +1840,9 @@ impl App {
         if let Some(session) = shell_capture.as_deref_mut() {
             session.after_present(state, presented_shell)?;
         }
+        if let Some(session) = hidden_run.as_deref() {
+            session.wait_for_presented_frame(&state.renderer.gpu.device, submission.index())?;
+        }
         if let Some(pending_capture) = pending_capture {
             let pixels = pending_capture.finish(
                 &state.renderer.gpu.device,
