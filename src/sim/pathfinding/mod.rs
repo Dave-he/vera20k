@@ -33,11 +33,13 @@ pub mod zone_search;
 pub use self::core::*;
 pub use self::goal_field::GoalField;
 
-#[cfg(test)] // shared by test groups
-#[path = "zone_map_tests.rs"]
-mod zone_map_tests;
+#[cfg(all(test, tests_sim_pathfinding))]
+mod all01_west_click_diagnostic;
 #[cfg(all(test, tests_sim_pathfinding))]
 #[path = "goal_field_tests.rs"]
 mod goal_field_tests;
+#[cfg(test)] // shared by test groups
+#[path = "zone_map_tests.rs"]
+mod zone_map_tests;
 #[cfg(all(test, any(tests_sim_pathfinding, tests_sim_movement)))]
 mod zone_threat_retail_tests;

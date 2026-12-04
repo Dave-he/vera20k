@@ -3103,6 +3103,14 @@ impl GameEntity {
                 .is_some_and(|leaf| (27..=30).contains(&leaf.doing()))
     }
 
+    /// Infantry+0x6DC, the failed-path receiver's `Can_Enter_Cell` answer
+    /// (`0x0051DAF0`, called from `FootClass::Find_Path` failure `0x004D4044`).
+    pub fn infantry_cell_entry_blocked(&self) -> bool {
+        self.infantry
+            .as_ref()
+            .is_some_and(|infantry| infantry.cell_entry_blocked())
+    }
+
     /// Techno `+0x2A4`; see [`CrushImmunity`].
     ///
     /// [`CrushImmunity`]: crate::sim::deploy::CrushImmunity

@@ -209,7 +209,7 @@ impl FootPathRuntime {
     }
 
     /// `Foot+0x64C`, the path retries left.
-    pub(crate) const fn retries_left(&self) -> u32 {
+    pub const fn retries_left(&self) -> u32 {
         self.retries_left
     }
 

@@ -967,7 +967,10 @@ fn gradient_route(
             height,
             Some(parent_cell),
             child_cell,
-            [corrected_deck(from, parent_cell), corrected_deck(to, child_cell)],
+            [
+                corrected_deck(from, parent_cell),
+                corrected_deck(to, child_cell),
+            ],
         );
         if is_at_bridge_level(child_height, child_cell) {
             // The field's plane is the ground one, so a deck cell is not on

@@ -101,10 +101,9 @@ pub(crate) use sidebar::{
 };
 #[cfg(all(test, tests_app_input_d_z))]
 use unit_orders::deploy_key_command;
+pub(crate) use unit_orders::deploy_key_commands;
 #[cfg(all(test, tests_app_input_d_z))]
-use unit_orders::{
-    deploy_key_commands, queue_area_guard_orders, queue_scatter_orders, queue_stop_orders,
-};
+use unit_orders::{queue_area_guard_orders, queue_scatter_orders, queue_stop_orders};
 use unit_orders::{
     queue_deploy_undeploy_for_selected, queue_guard_for_selected, queue_scatter_for_selected,
     queue_stop_for_selected,

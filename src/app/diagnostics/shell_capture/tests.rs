@@ -1114,62 +1114,12 @@ fn soviet_encounter_captures_select_the_real_campaign_and_bound_play_inputs() {
 #[test]
 fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
     use crate::ui::campaign_shell::CampaignSide;
-    let capture_cells: movies::TraceCaptureCells = [
-        (125, 83),
-        (130, 129),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-    ];
-    assert_eq!(movies::MAX_TRACE_CAPTURE_CELLS, capture_cells.len());
-    let leg_cells: movies::TraceLegs = [
-        (300, (90, 107)),
-        (1500, (48, 89)),
-        (0, (0, 0)),
-        (0, (0, 0)),
-        (0, (0, 0)),
-        (0, (0, 0)),
-        (0, (0, 0)),
-        (0, (0, 0)),
-    ];
-    assert_eq!(movies::MAX_TRACE_LEGS, leg_cells.len());
-    let attack_cells: movies::TraceAttackCells = [
-        (46, 69),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-        (0, 0),
-    ];
+    let mut capture_cells: movies::TraceCaptureCells = [(0, 0); movies::MAX_TRACE_CAPTURE_CELLS];
+    capture_cells[..2].copy_from_slice(&[(125, 83), (130, 129)]);
+    let mut leg_cells: movies::TraceLegs = [(0, (0, 0)); movies::MAX_TRACE_LEGS];
+    leg_cells[..2].copy_from_slice(&[(300, (90, 107)), (1500, (48, 89))]);
+    let mut attack_cells: movies::TraceAttackCells = [(0, 0); movies::MAX_TRACE_ATTACK_CELLS];
+    attack_cells[0] = (46, 69);
     let mut train_cells = movies::TraceTrain::default();
     assert!(train_cells.push(movies::TraceTypeName::new("ENGINEER").unwrap(), 6));
     for (name, side, scenario, tick, orders) in [
@@ -1185,6 +1135,15 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
             CampaignSide::Soviet,
             "SOV07TMD.MAP",
             1,
+            movies::TraceOrders::default(),
+        ),
+        (
+            // ALL06's Medium wave timer alone is 1,130 seconds, so a scripted
+            // mission can outlast the old 30,000-tick ceiling.
+            "campaign-trigger-trace-ALL06UMD-tick-60000",
+            CampaignSide::Allied,
+            "ALL06UMD.MAP",
+            60000,
             movies::TraceOrders::default(),
         ),
         (
@@ -1270,6 +1229,155 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
             },
         ),
         (
+            // The checkpoint joins the tick and the plan with a hyphen, and
+            // the plan's own first segment carries one too: the tick is
+            // still the tick.
+            "campaign-trigger-trace-ALL01UMD-tick-18000--reveal-push-91-105",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                reveal: true,
+                push: Some((91, 105)),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            "campaign-trigger-trace-SOV06LMD-tick-24000-deploy-600-train-LUNR-4",
+            CampaignSide::Soviet,
+            "SOV06LMD.MAP",
+            24000,
+            movies::TraceOrders {
+                deploy_at: Some(600),
+                train: {
+                    let mut units = movies::TraceTrain::default();
+                    assert!(units.push(movies::TraceTypeName::new("LUNR").unwrap(), 4));
+                    units
+                },
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            "campaign-trigger-trace-SOV05UMD-tick-3000-unload-1680-deploy-2400",
+            CampaignSide::Soviet,
+            "SOV05UMD.MAP",
+            3000,
+            movies::TraceOrders {
+                unload_at: Some(1680),
+                deploy_at: Some(2400),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            "campaign-trigger-trace-SOV04DMD-tick-24000-move-12000-RMNV-103-20-film-300",
+            CampaignSide::Soviet,
+            "SOV04DMD.MAP",
+            24000,
+            movies::TraceOrders {
+                named_moves: Some((
+                    {
+                        let mut moves = movies::TraceNamedMoves::default();
+                        moves[0] = (
+                            12000,
+                            movies::TraceTypeName::new("RMNV").unwrap(),
+                            (103, 20),
+                        );
+                        moves
+                    },
+                    1,
+                )),
+                film_every: Some(300),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // A plan may name several moves: each is its own player order,
+            // with its own tick, unit type and cell.
+            "campaign-trigger-trace-SOV04DMD-tick-24000-move-2200-HTNK-138-66-move-7000-RMNV-103-20",
+            CampaignSide::Soviet,
+            "SOV04DMD.MAP",
+            24000,
+            movies::TraceOrders {
+                named_moves: Some((
+                    {
+                        let mut moves = movies::TraceNamedMoves::default();
+                        moves[0] = (2200, movies::TraceTypeName::new("HTNK").unwrap(), (138, 66));
+                        moves[1] = (7000, movies::TraceTypeName::new("RMNV").unwrap(), (103, 20));
+                        moves
+                    },
+                    2,
+                )),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            "campaign-trigger-trace-ALL03UMD-tick-12000--reveal-attack-type-MTNK-attack-at-600-attack-48-89",
+            CampaignSide::Allied,
+            "ALL03UMD.MAP",
+            12000,
+            movies::TraceOrders {
+                reveal: true,
+                attack_type: movies::TraceTypeName::new("MTNK"),
+                attack_after: Some(600),
+                attack: Some((
+                    {
+                        let mut cells: movies::TraceAttackCells =
+                            [(0, 0); movies::MAX_TRACE_ATTACK_CELLS];
+                        cells[0] = (48, 89);
+                        cells
+                    },
+                    1,
+                )),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // A plan may name the type of the object the attack cell holds,
+            // the way a player clicks that object's sprite when the cell
+            // carries more than one object.
+            "campaign-trigger-trace-SOV04DMD-tick-30000-attack-at-6200-attack-118-33-attack-unit-YURI",
+            CampaignSide::Soviet,
+            "SOV04DMD.MAP",
+            30000,
+            movies::TraceOrders {
+                attack_after: Some(6200),
+                attack_target_type: movies::TraceTypeName::new("YURI"),
+                attack: Some((
+                    {
+                        let mut cells: movies::TraceAttackCells =
+                            [(0, 0); movies::MAX_TRACE_ATTACK_CELLS];
+                        cells[0] = (118, 33);
+                        cells
+                    },
+                    1,
+                )),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // A wall overlay is no object, so the plan force-fires on its
+            // cell the way a player Ctrl+clicks it.
+            "campaign-trigger-trace-ALL01UMD-tick-16000-force-type-MTNK-force-at-2400-force-50-69,50-73",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            16000,
+            movies::TraceOrders {
+                force_type: movies::TraceTypeName::new("MTNK"),
+                force_after: Some(2400),
+                force: Some((
+                    {
+                        let mut cells: movies::TraceAttackCells =
+                            [(0, 0); movies::MAX_TRACE_ATTACK_CELLS];
+                        cells[0] = (50, 69);
+                        cells[1] = (50, 73);
+                        cells
+                    },
+                    2,
+                )),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
             // The screenshot interval is a player order as well: it names
             // the pictures the run leaves of the same battle.
             "campaign-trigger-trace-ALL01UMD-tick-18000-film-300",
@@ -1298,17 +1406,15 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
     for invalid in [
         "campaign-trigger-trace-ALL08UMD-tick-100",
         "campaign-trigger-trace-ALL01UMD-tick-0",
-        "campaign-trigger-trace-ALL01UMD-tick-30001",
+        "campaign-trigger-trace-ALL01UMD-tick-120001",
         "campaign-trigger-trace-ALL01UMD",
         "campaign-trigger-trace-ALL01UMD-tick-100-push-5",
         "campaign-trigger-trace-ALL01UMD-tick-100-capture-125",
         "campaign-trigger-trace-ALL01UMD-tick-100-capture-125-65536",
-        "campaign-trigger-trace-ALL01UMD-tick-100-capture-1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8,9-9",
         "campaign-trigger-trace-ALL01UMD-tick-100-push--1-5",
         "campaign-trigger-trace-ALL01UMD-tick-100-push-capture-1-1",
         "campaign-trigger-trace-ALL01UMD-tick-100-legs-abc-1-1",
         "campaign-trigger-trace-ALL01UMD-tick-100-legs-100-1",
-        "campaign-trigger-trace-ALL01UMD-tick-100-legs-100-1-1,200-2-2,300-3-3,400-4-4,500-5-5,600-6-6,700-7-7,800-8-8,900-9-9",
         "campaign-trigger-trace-ALL01UMD-tick-100-capture-push-1-1",
         "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER",
         "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-0",
@@ -1317,38 +1423,54 @@ fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
         "campaign-trigger-trace-ALL01UMD-tick-100-capture-after-abc",
         "campaign-trigger-trace-ALL01UMD-tick-100-film-abc",
         "campaign-trigger-trace-ALL01UMD-tick-100-film-0",
+        "campaign-trigger-trace-SOV06LMD-tick-100-deploy--1",
+        "campaign-trigger-trace-SOV04DMD-tick-100-move-20--103-20",
+        "campaign-trigger-trace-SOV04DMD-tick-100-move-20-RMNV-103",
+        "campaign-trigger-trace-ALL01UMD-tick-100-attack-unit-YURI",
     ] {
         assert!(ShellCaptureCheckpoint::parse(invalid).is_err());
     }
-    // The capture list holds exactly as many cells as the probe may name.
-    let eight: movies::TraceCaptureCells = [
-        (1, 1),
-        (2, 2),
-        (3, 3),
-        (4, 4),
-        (5, 5),
-        (6, 6),
-        (7, 7),
-        (8, 8),
-    ];
-    assert_eq!(
-        ShellCaptureCheckpoint::parse(
-            "campaign-trigger-trace-ALL01UMD-tick-100-capture-1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8",
-        )
-        .unwrap()
-        .movies_target(),
-        Some(movies::MoviesTarget::CampaignStart {
-            side: CampaignSide::Allied,
-            target: movies::CampaignStartTarget::Opening(movies::OpeningTarget::TriggerTrace {
-                scenario: "ALL01UMD.MAP",
-                tick: 100,
-                orders: movies::TraceOrders {
-                    capture: Some((eight, 8)),
-                    ..movies::TraceOrders::default()
-                },
-            },),
-        })
-    );
+}
+
+#[test]
+fn trigger_trace_accepts_a_full_target_list_but_not_one_more_cell() {
+    for (verb, limit, entry) in [
+        ("capture", 32, "1-1"),
+        ("attack", 128, "1-1"),
+        ("legs", 16, "1-1-1"),
+    ] {
+        // At capacity, leave a distinct final entry to detect truncation.
+        let last = if verb == "legs" { "2-2-2" } else { "2-2" };
+        let list = format!("{}{last}", format!("{entry},").repeat(limit - 1));
+        let name = format!("campaign-trigger-trace-ALL01UMD-tick-100-{verb}-{list}");
+        let checkpoint = ShellCaptureCheckpoint::parse(&name).unwrap();
+        let Some(movies::MoviesTarget::CampaignStart {
+            target:
+                movies::CampaignStartTarget::Opening(movies::OpeningTarget::TriggerTrace {
+                    orders, ..
+                }),
+            ..
+        }) = checkpoint.movies_target()
+        else {
+            panic!("{verb} did not parse as a trigger trace");
+        };
+        let (count, last_cell) = match verb {
+            "capture" => orders
+                .capture
+                .map(|(cells, count)| (count, cells[limit - 1])),
+            "attack" => orders
+                .attack
+                .map(|(cells, count)| (count, cells[limit - 1])),
+            _ => orders.legs.map(|(legs, count)| (count, legs[limit - 1].1)),
+        }
+        .unwrap();
+        assert_eq!(usize::from(count), limit, "{verb}");
+        assert_eq!(last_cell, (2, 2), "{verb}");
+        assert!(
+            ShellCaptureCheckpoint::parse(&format!("{name},{entry}")).is_err(),
+            "{verb}"
+        );
+    }
 }
 
 #[test]

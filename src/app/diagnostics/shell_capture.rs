@@ -80,7 +80,12 @@ const CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE: &str = "campaign-all1-first-live-fram
 /// `-launch-at-<TICK>` delays that click, and `-c4-<X>-<Y>` names the cell
 /// of the building a C4 carrier sabotages. `-c4-at-<TICK>` delays that order.
 /// `-attack-<X>-<Y>[,<X>-<Y>...]` names the cells of the enemy objects the
-/// player's units attack, and `-attack-at-<TICK>` delays that order.
+/// player's units attack, `-attack-at-<TICK>` delays that order and
+/// `-attack-type-<TYPE>` limits the attackers to that unit type.
+/// `-deploy-<TICK>` unfolds the construction yard the way the D key does,
+/// and `-move-<TICK>-<TYPE>-<X>-<Y>` gives every unit of that type the
+/// player's click at that cell: an enemy on the cell is the target the
+/// player would click, an empty cell is a march.
 const CHECKPOINT_CAMPAIGN_TRIGGER_TRACE_PREFIX: &str = "campaign-trigger-trace-";
 const CHECKPOINT_CAMPAIGN_SOV1_FIRST_LIVE: &str = "campaign-sov1-first-live-frame";
 const CHECKPOINT_CAMPAIGN_ALL1_ABORT_RETURN: &str = "campaign-all1-abort-return";
@@ -504,8 +509,8 @@ impl ShellCaptureCheckpoint {
                 .parse()
                 .context("trigger trace tick is not an integer")?;
             ensure!(
-                (1..=30000).contains(&tick),
-                "trigger trace tick must be 1..=30000"
+                (1..=120000).contains(&tick),
+                "trigger trace tick must be 1..=120000"
             );
             return Ok(Self::CampaignOpening(movies::OpeningTarget::TriggerTrace {
                 scenario,
@@ -2054,8 +2059,14 @@ fn parse_u32(value: String, flag: &str) -> Result<u32> {
 /// `-c4-<X>-<Y>` cell of the building a C4 carrier sabotages, the
 /// `-c4-at-<TICK>` delay before that order, the `-attack-<X>-<Y>[,<X>-<Y>...]`
 /// cells of the enemy buildings the player's units attack, the
-/// `-attack-at-<TICK>` delay before that order, and the `-film-<TICKS>`
-/// screenshot interval.
+/// `-attack-at-<TICK>` delay before that order, the `-attack-unit-<TYPE>`
+/// type of the object the attack cells name when a cell holds more than one
+/// object and the cell's own pick would choose another, the
+/// `-force-<X>-<Y>[,<X>-<Y>...]` cells the player's units force-fire on
+/// (Ctrl+click, which is how a player shoots a wall overlay), the
+/// `-force-at-<TICK>` delay before that order and the `-force-type-<TYPE>`
+/// limit on the units that take it, `-unload-<TICK>` for
+/// loaded ground transports, and the `-film-<TICKS>` screenshot interval.
 /// The segments may come in any order.
 fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
     // The capture list and the capture delay both start with "-capture-", so
@@ -2092,14 +2103,36 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         .match_indices("-c4-")
         .map(|(at, _)| at)
         .find(|at| Some(*at) != c4_after_at);
-    // The attack and its delay both start with "-attack-", so the attack is
-    // the "-attack-" that is not the start of "-attack-at-".
     let attack_after_at = value.find("-attack-at-");
+    let attack_type_at = value.find("-attack-type-");
+    let attack_unit_at = value.find("-attack-unit-");
     let attack_at = value
         .match_indices("-attack-")
         .map(|(at, _)| at)
-        .find(|at| Some(*at) != attack_after_at);
+        .find(|at| {
+            Some(*at) != attack_after_at
+                && Some(*at) != attack_type_at
+                && Some(*at) != attack_unit_at
+        });
+    // The force-fire cells and their delay both start with "-force-", so the
+    // cells are the "-force-" that starts neither "-force-at-" nor
+    // "-force-type-".
+    let force_after_at = value.find("-force-at-");
+    let force_type_at = value.find("-force-type-");
+    let force_at = value
+        .match_indices("-force-")
+        .map(|(at, _)| at)
+        .find(|at| Some(*at) != force_after_at && Some(*at) != force_type_at);
+    let deploy_at = value.find("-deploy-");
+    let unload_at = value.find("-unload-");
+    // A plan may name several moves: each is its own player order, with its
+    // own tick, unit type and cell.
+    let move_ats: Vec<usize> = value.match_indices("-move-").map(|(at, _)| at).collect();
+    let move_at = move_ats.first().copied();
     let starts = [
+        deploy_at,
+        unload_at,
+        move_at,
         push_at,
         capture_at,
         legs_at,
@@ -2114,9 +2147,24 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         c4_after_at,
         attack_at,
         attack_after_at,
+        attack_type_at,
+        attack_unit_at,
+        force_at,
+        force_after_at,
+        force_type_at,
     ];
+    // Every named move starts a segment of its own, so a move's own text
+    // ends where the next move begins.
+    let starts: Vec<Option<usize>> = starts
+        .into_iter()
+        .chain(move_ats.iter().copied().skip(1).map(Some))
+        .collect();
+    // The checkpoint joins the tick and the plan with a hyphen, and every
+    // plan segment starts with a hyphen of its own. A plan whose first
+    // segment carries that hyphen leaves the separator in the head, so the
+    // head is trimmed before it is read as the tick.
     let head = match starts.iter().flatten().copied().min() {
-        Some(index) => &value[..index],
+        Some(index) => value[..index].trim_end_matches('-'),
         None => value,
     };
     // A segment runs to the next segment that starts after it.
@@ -2130,6 +2178,47 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
             .unwrap_or(value.len())
     };
     let mut orders = TraceOrders::default();
+    if let Some(index) = deploy_at {
+        let tick = value
+            .get(index + "-deploy-".len()..end_of(index))
+            .context("trigger trace -deploy tick is missing")?;
+        orders.deploy_at = Some(tick.parse().context("trigger trace -deploy tick")?);
+    }
+    if let Some(index) = unload_at {
+        let tick = value
+            .get(index + "-unload-".len()..end_of(index))
+            .context("trigger trace -unload tick is missing")?;
+        orders.unload_at = Some(tick.parse().context("trigger trace -unload tick")?);
+    }
+    if !move_ats.is_empty() {
+        let mut named_moves = movies::TraceNamedMoves::default();
+        let mut count = 0u8;
+        for index in move_ats {
+            let order = value
+                .get(index + "-move-".len()..end_of(index))
+                .context("trigger trace -move order is missing")?;
+            let (tick, target) = order
+                .split_once('-')
+                .context("trigger trace -move requires <tick>-<type>-<X>-<Y>")?;
+            let (name, cell) = target
+                .split_once('-')
+                .context("trigger trace -move requires a type and cell")?;
+            let name = movies::TraceTypeName::new(name)
+                .filter(|name| !name.as_str().is_empty())
+                .context("trigger trace -move has an invalid type name")?;
+            let tick = tick.parse().context("trigger trace -move tick")?;
+            let cell = parse_trace_cell(cell, "-move-")?;
+            if count as usize >= movies::MAX_TRACE_NAMED_MOVES {
+                anyhow::bail!(
+                    "trigger trace names more than {} moves",
+                    movies::MAX_TRACE_NAMED_MOVES
+                );
+            }
+            named_moves[count as usize] = (tick, name, cell);
+            count += 1;
+        }
+        orders.named_moves = Some((named_moves, count));
+    }
     if let Some(index) = push_at {
         let start = index + "-push-".len();
         let cell = value
@@ -2240,6 +2329,64 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
             .get(start..end_of(index))
             .context("trigger trace -attack-at tick is missing")?;
         orders.attack_after = Some(tick.parse().context("trigger trace -attack-at tick")?);
+    }
+    if let Some(index) = attack_type_at {
+        ensure!(
+            orders.attack.is_some(),
+            "trigger trace -attack-type needs -attack cells"
+        );
+        let name = value
+            .get(index + "-attack-type-".len()..end_of(index))
+            .context("trigger trace -attack-type name is missing")?;
+        orders.attack_type = Some(
+            movies::TraceTypeName::new(name)
+                .filter(|name| !name.as_str().is_empty())
+                .context("trigger trace -attack-type has an invalid name")?,
+        );
+    }
+    if let Some(index) = attack_unit_at {
+        ensure!(
+            orders.attack.is_some(),
+            "trigger trace -attack-unit needs -attack cells"
+        );
+        let name = value
+            .get(index + "-attack-unit-".len()..end_of(index))
+            .context("trigger trace -attack-unit name is missing")?;
+        orders.attack_target_type = Some(
+            movies::TraceTypeName::new(name)
+                .filter(|name| !name.as_str().is_empty())
+                .context("trigger trace -attack-unit has an invalid name")?,
+        );
+    }
+    if let Some(index) = force_at {
+        let cells = value
+            .get(index + "-force-".len()..end_of(index))
+            .context("trigger trace -force cells are missing")?;
+        orders.force = Some(parse_trace_attack_cells(cells)?);
+    }
+    if let Some(index) = force_after_at {
+        ensure!(
+            orders.force.is_some(),
+            "trigger trace -force-at needs -force cells"
+        );
+        let tick = value
+            .get(index + "-force-at-".len()..end_of(index))
+            .context("trigger trace -force-at tick is missing")?;
+        orders.force_after = Some(tick.parse().context("trigger trace -force-at tick")?);
+    }
+    if let Some(index) = force_type_at {
+        ensure!(
+            orders.force.is_some(),
+            "trigger trace -force-type needs -force cells"
+        );
+        let name = value
+            .get(index + "-force-type-".len()..end_of(index))
+            .context("trigger trace -force-type name is missing")?;
+        orders.force_type = Some(
+            movies::TraceTypeName::new(name)
+                .filter(|name| !name.as_str().is_empty())
+                .context("trigger trace -force-type has an invalid name")?,
+        );
     }
     Ok((head, orders))
 }

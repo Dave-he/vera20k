@@ -374,7 +374,7 @@ pub(super) fn queue_deploy_undeploy_for_selected(state: &mut AppState) {
 ///
 /// Its closing sound reads `Rules+0x72C`, which no INI key sets: the
 /// constructor's -1 (`0x0066606A`) plays nothing.
-pub(super) fn deploy_key_commands(
+pub(crate) fn deploy_key_commands(
     sim: &crate::sim::world::Simulation,
     rules: Option<&crate::rules::ruleset::RuleSet>,
     selection: &[u64],
