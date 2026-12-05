@@ -178,7 +178,9 @@ def test_modules(root: Path, crates: dict[str, Crate]) -> list[TestMod]:
             package, base = owner[top].package, module_path(relative)
         else:
             continue
-        text = path.read_text(encoding='utf-8')
+        # Read the bytes rewrite() edits: read_text() would fold CRLF into LF and
+        # shift every offset after the first carriage return.
+        text = path.read_bytes().decode('utf-8')
         for match in _ATTRIBUTE.finditer(text):
             start = match.end(1)
             end = _attribute_end(text, start)

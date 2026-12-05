@@ -110,5 +110,28 @@ class TestGroupTests(unittest.TestCase):
             '))]'))
 
 
+    def test_tag_edits_a_crlf_source_at_its_own_attribute(self):
+        """A CRLF source keeps every other byte: folding CRLF into LF shifts each later offset."""
+        body = (
+            'pub(crate) fn notice(process_assets: &ProcessAssets) -> Option<String> {\r\n'
+            '    let original = process_assets.original_files();\r\n'
+            '    None\r\n'
+            '}\r\n'
+            '\r\n'
+            '#[cfg(test)]\r\n'
+            'mod tests {\r\n'
+            '    #[test]\r\n'
+            '    fn keeps() {}\r\n'
+            '}\r\n')
+        source = self.root / 'src/sim/crlf.rs'
+        source.write_bytes(body.encode('utf-8'))
+        self.assertEqual(group_tests.tag(self.root), 4)
+        after = source.read_bytes().decode('utf-8')
+        # The attribute is the only change: the signature above it survives intact.
+        self.assertEqual(after.replace('#[cfg(all(test, tests_sim))]', '#[cfg(test)]'), body)
+        self.assertIn('#[cfg(all(test, tests_sim))]\r\nmod tests {', after)
+        self.assertEqual(group_tests.problems(self.root), [])
+
+
 if __name__ == '__main__':
     unittest.main()
