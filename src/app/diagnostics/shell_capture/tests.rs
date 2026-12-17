@@ -521,3 +521,253 @@ fn running_title_waits_for_the_retained_terminal_frame() {
     snapshot.title_terminal_persistent = false;
     assert!(!steady_main_menu_capture_ready(snapshot).expect("wait"));
 }
+
+#[test]
+fn trigger_trace_checkpoint_selects_the_named_retail_mission_and_its_side() {
+    use crate::ui::campaign_shell::CampaignSide;
+    let mut capture_cells: movies::TraceCaptureCells = [(0, 0); movies::MAX_TRACE_CAPTURE_CELLS];
+    capture_cells[..2].copy_from_slice(&[(125, 83), (130, 129)]);
+    let mut leg_cells: movies::TraceLegs = [(0, (0, 0)); movies::MAX_TRACE_LEGS];
+    leg_cells[..2].copy_from_slice(&[(300, (90, 107)), (1500, (48, 89))]);
+    let mut attack_cells: movies::TraceAttackCells = [(0, 0); movies::MAX_TRACE_ATTACK_CELLS];
+    attack_cells[0] = (46, 69);
+    let mut train_cells = movies::TraceTrain::default();
+    assert!(train_cells.push(movies::TraceTypeName::new("ENGINEER").unwrap(), 6));
+    for (name, side, scenario, tick, orders) in [
+        (
+            "campaign-trigger-trace-all04dmd-tick-9000",
+            CampaignSide::Allied,
+            "ALL04DMD.MAP",
+            9000,
+            movies::TraceOrders::default(),
+        ),
+        (
+            "campaign-trigger-trace-SOV07TMD-tick-1",
+            CampaignSide::Soviet,
+            "SOV07TMD.MAP",
+            1,
+            movies::TraceOrders::default(),
+        ),
+        (
+            "campaign-trigger-trace-ALL01UMD-tick-18000-push-125-83-capture-125-83,130-129",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                push: Some((125, 83)),
+                capture: Some((capture_cells, 2)),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The two segments may come in either order.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-capture-125-83,130-129-push-91-105",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                push: Some((91, 105)),
+                capture: Some((capture_cells, 2)),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The legs keep the tick order, whatever order they are named in.
+            "campaign-trigger-trace-ALL03UMD-tick-18000-legs-1500-48-89,300-90-107",
+            CampaignSide::Allied,
+            "ALL03UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                legs: Some((leg_cells, 2)),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The march is the player's own right-click on the ground, which
+            // native admits into ground the player has not spotted.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-march-1500-48-89,300-90-107",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                march: Some((leg_cells, 2)),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The trains and the capture delay are player orders too.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-train-ENGINEER-6-capture-after-9000",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                train: train_cells,
+                capture_after: Some(9000),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The training batch may repeat on an interval, so a base the
+            // map builds later still gets the order.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-train-ENGINEER-6-train-every-900",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                train: train_cells,
+                train_every: Some(900),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The plan may name a target the player has not spotted: the
+            // shroud gate of the plan's own clicks is lifted.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-attack-46-69-reveal",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                attack: Some((attack_cells, 1)),
+                reveal: true,
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The checkpoint joins the tick and the plan with a hyphen, and
+            // the plan's own first segment carries one too: the tick is
+            // still the tick.
+            "campaign-trigger-trace-ALL01UMD-tick-18000--reveal-push-91-105",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                reveal: true,
+                push: Some((91, 105)),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            "campaign-trigger-trace-ALL01UMD-tick-18000-film-300",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                film_every: Some(300),
+                ..movies::TraceOrders::default()
+            },
+        ),
+        (
+            // The plan saves and reloads mid-mission on the named tick.
+            "campaign-trigger-trace-ALL01UMD-tick-18000-save-at-3000",
+            CampaignSide::Allied,
+            "ALL01UMD.MAP",
+            18000,
+            movies::TraceOrders {
+                save_at: Some(3000),
+                ..movies::TraceOrders::default()
+            },
+        ),
+    ] {
+        assert_eq!(
+            ShellCaptureCheckpoint::parse(name).unwrap().movies_target(),
+            Some(movies::MoviesTarget::CampaignStart {
+                side,
+                target: movies::CampaignStartTarget::Opening(movies::OpeningTarget::TriggerTrace {
+                    scenario,
+                    tick,
+                    orders,
+                }),
+            })
+        );
+    }
+    for invalid in [
+        "campaign-trigger-trace-ALL01UMD-tick-0",
+        "campaign-trigger-trace-ALL01UMD-tick-30001",
+        "campaign-trigger-trace-ALL01UMD",
+        "campaign-trigger-trace-NOTAMAP-tick-100",
+        "campaign-trigger-trace-ALL01UMD-tick-100-push-5",
+        "campaign-trigger-trace-ALL01UMD-tick-100-capture-125",
+        "campaign-trigger-trace-ALL01UMD-tick-100-capture-125-65536",
+        "campaign-trigger-trace-ALL01UMD-tick-100-push--1-5",
+        "campaign-trigger-trace-ALL01UMD-tick-100-legs-abc-1-1",
+        "campaign-trigger-trace-ALL01UMD-tick-100-march-abc-1-1",
+        "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER",
+        "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-0",
+        "campaign-trigger-trace-ALL01UMD-tick-100-train-ENGINEER-many",
+        "campaign-trigger-trace-ALL01UMD-tick-100--train-every-0",
+        "campaign-trigger-trace-ALL01UMD-tick-100-film-0",
+        "campaign-trigger-trace-ALL01UMD-tick-100-attack-5",
+        "campaign-trigger-trace-ALL01UMD-tick-100-launch-",
+        "campaign-trigger-trace-ALL01UMD-tick-100-save-at-0",
+        "campaign-trigger-trace-ALL01UMD-tick-100-save-at-",
+    ] {
+        assert!(
+            ShellCaptureCheckpoint::parse(invalid).is_err(),
+            "{invalid:?} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn no_audio_switch_keeps_automated_runs_silent() {
+    let AppLaunchMode::ShellCapture(request) =
+        parse_launch_args(valid_args(&new_output_path("audio-on"))).unwrap()
+    else {
+        panic!("capture");
+    };
+    assert!(request.audio_enabled(), "audio is on unless asked off");
+
+    let mut values = valid_args(&new_output_path("audio-off"));
+    values.push("--no-audio".into());
+    let AppLaunchMode::ShellCapture(request) = parse_launch_args(values).unwrap() else {
+        panic!("capture");
+    };
+    assert!(!request.audio_enabled());
+
+    let mut values = valid_args(&new_output_path("audio-twice"));
+    values.push("--no-audio".into());
+    values.push("--no-audio".into());
+    assert!(parse_launch_args(values).is_err(), "a repeat is a mistake");
+}
+
+#[test]
+fn trigger_trace_accepts_a_full_target_list_but_not_one_more_cell() {
+    for (verb, limit, entry, last) in [
+        ("capture", movies::MAX_TRACE_CAPTURE_CELLS, "1-1", "2-2"),
+        ("attack", movies::MAX_TRACE_ATTACK_CELLS, "1-1", "2-2"),
+        ("legs", movies::MAX_TRACE_LEGS, "1-1-1", "2-2-2"),
+        ("march", movies::MAX_TRACE_LEGS, "1-1-1", "2-2-2"),
+    ] {
+        // At capacity, leave a distinct final entry to detect truncation.
+        let list = format!("{}{last}", format!("{entry},").repeat(limit - 1));
+        let name = format!("campaign-trigger-trace-ALL01UMD-tick-100-{verb}-{list}");
+        let checkpoint = ShellCaptureCheckpoint::parse(&name).unwrap();
+        let Some(movies::MoviesTarget::CampaignStart {
+            target:
+                movies::CampaignStartTarget::Opening(movies::OpeningTarget::TriggerTrace {
+                    orders, ..
+                }),
+            ..
+        }) = checkpoint.movies_target()
+        else {
+            panic!("{verb} did not parse as a trigger trace");
+        };
+        let (count, last_cell) = match verb {
+            "capture" => orders
+                .capture
+                .map(|(cells, count)| (count, cells[limit - 1])),
+            "attack" => orders
+                .attack
+                .map(|(cells, count)| (count, cells[limit - 1])),
+            "legs" => orders.legs.map(|(legs, count)| (count, legs[limit - 1].1)),
+            _ => orders.march.map(|(legs, count)| (count, legs[limit - 1].1)),
+        }
+        .unwrap();
+        assert_eq!(usize::from(count), limit, "{verb}");
+        assert_eq!(last_cell, (2, 2), "{verb}");
+        assert!(
+            ShellCaptureCheckpoint::parse(&format!("{name},{entry}")).is_err(),
+            "{verb}"
+        );
+    }
+}

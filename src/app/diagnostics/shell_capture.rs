@@ -112,8 +112,9 @@ const CHECKPOINT_CAMPAIGN_ALL1_LOADING_FIRST: &str = "campaign-all1-loading-firs
 const CHECKPOINT_CAMPAIGN_SOV1_LOADING_FIRST: &str = "campaign-sov1-loading-first-frame";
 const CHECKPOINT_CAMPAIGN_ALL1_FIRST_LIVE: &str = "campaign-all1-first-live-frame";
 /// `campaign-trigger-trace-<MAP>-tick-<N>[-push-<X>-<Y>][-capture-<X>-<Y>[,...]]`
-/// records trigger Springs from a retail mission. `-push` orders an attack-move
-/// and `-capture` names the buildings the probe captures, in order. The two
+/// records trigger Springs from a retail mission. `-push` orders an attack-move,
+/// `-march-<tick>-<X>-<Y>[,...]` a plain move into ground the player has not
+/// spotted, and `-capture` names the buildings the probe captures, in order. The two
 /// segments may come in either order; the push cell and the capture cells
 /// name different places. `-train-<TYPE>-<N>` trains units and
 /// `-train-every-<TICKS>` repeats that training batch on that interval,
@@ -1381,6 +1382,9 @@ pub struct ShellCaptureRequest {
     output_dir: PathBuf,
     /// Diagnostic wall-time override; production session timers keep their owners.
     timeout: Option<Duration>,
+    /// `--no-audio`: `-NOAUDIO`'s disposition, so an automated run on a
+    /// machine with speakers stays silent. On otherwise.
+    audio_enabled: bool,
     live_lan: Option<LiveLanConfig>,
     live_online: Option<LiveOnlineConfig>,
     /// `--language <tag>`: VERA's interface language, such as `zh-CN` or the
@@ -1512,6 +1516,10 @@ impl ShellCaptureRequest {
         self.checkpoint
     }
 
+    pub(crate) fn audio_enabled(&self) -> bool {
+        self.audio_enabled
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -1572,6 +1580,7 @@ where
     let mut cursor_y = None;
     let mut output_dir = None;
     let mut timeout = None;
+    let mut no_audio = false;
     let mut lan_production_broadcast = false;
     let mut lan_bind = None;
     let mut lan_peer = None;
@@ -1766,6 +1775,10 @@ where
                 next_utf8(&mut args, "value after --language")?,
                 "--language",
             )?,
+            "--no-audio" => {
+                ensure!(!no_audio, "duplicate --no-audio");
+                no_audio = true;
+            }
             "--wide-main-menu" => {
                 ensure!(!wide_main_menu, "duplicate --wide-main-menu");
                 wide_main_menu = true;
@@ -2279,6 +2292,7 @@ where
         cursor_y,
         output_dir,
         timeout,
+        audio_enabled: !no_audio,
         live_lan,
         live_online,
         language,
@@ -2313,6 +2327,7 @@ fn parse_u32(value: String, flag: &str) -> Result<u32> {
 /// Read the player orders of a trigger trace checkpoint. The checkpoint names
 /// the `-push-<X>-<Y>` cell, the `-capture-<X>-<Y>[,<X>-<Y>...]` cell list,
 /// the `-legs-<tick>-<X>-<Y>[,<tick>-<X>-<Y>...]` leg list, the
+/// `-march-<tick>-<X>-<Y>[,<tick>-<X>-<Y>...]` plain-move leg list, the
 /// `-train-<TYPE>-<N>[,<TYPE>-<N>...]` unit list, the
 /// `-train-every-<TICKS>` interval the training batch repeats on, the
 /// `-reveal` flag that lifts the shroud gate of the plan's clicks, the
@@ -2321,8 +2336,8 @@ fn parse_u32(value: String, flag: &str) -> Result<u32> {
 /// `-c4-<X>-<Y>` cell of the building a C4 carrier sabotages, the
 /// `-c4-at-<TICK>` delay before that order, the `-attack-<X>-<Y>[,<X>-<Y>...]`
 /// cells of the enemy buildings the player's units attack, the
-/// `-attack-at-<TICK>` delay before that order, and the `-film-<TICKS>`
-/// screenshot interval.
+/// `-attack-at-<TICK>` delay before that order, the `-film-<TICKS>`
+/// screenshot interval, and the `-save-at-<TICK>` mid-mission save/load.
 /// The segments may come in any order.
 fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
     // The capture list and the capture delay both start with "-capture-", so
@@ -2334,6 +2349,7 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         .find(|at| Some(*at) != capture_after_at);
     let push_at = value.find("-push-");
     let legs_at = value.find("-legs-");
+    let march_at = value.find("-march-");
     // The training list and its repeat interval both start with "-train-",
     // so the list is the "-train-" that is not the start of
     // "-train-every-".
@@ -2366,10 +2382,12 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         .match_indices("-attack-")
         .map(|(at, _)| at)
         .find(|at| Some(*at) != attack_after_at);
+    let save_at_at = value.find("-save-at-");
     let starts = [
         push_at,
         capture_at,
         legs_at,
+        march_at,
         train_at,
         train_every_at,
         reveal_at,
@@ -2381,45 +2399,10 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
         c4_after_at,
         attack_at,
         attack_after_at,
-    ];
-    let film_at = value.find("-film-");
-    // The launch and its delay both start with "-launch-", so the launch is
-    // the "-launch-" that is not the start of "-launch-at-".
-    let launch_after_at = value.find("-launch-at-");
-    let launch_at = value
-        .match_indices("-launch-")
-        .map(|(at, _)| at)
-        .find(|at| Some(*at) != launch_after_at);
-    // The sabotage and its delay both start with "-c4-", so the sabotage is
-    // the "-c4-" that is not the start of "-c4-at-".
-    let c4_after_at = value.find("-c4-at-");
-    let c4_at = value
-        .match_indices("-c4-")
-        .map(|(at, _)| at)
-        .find(|at| Some(*at) != c4_after_at);
-    // The attack and its delay both start with "-attack-", so the attack is
-    // the "-attack-" that is not the start of "-attack-at-".
-    let attack_after_at = value.find("-attack-at-");
-    let attack_at = value
-        .match_indices("-attack-")
-        .map(|(at, _)| at)
-        .find(|at| Some(*at) != attack_after_at);
-    let starts = [
-        push_at,
-        capture_at,
-        legs_at,
-        train_at,
-        capture_after_at,
-        film_at,
-        launch_at,
-        launch_after_at,
-        c4_at,
-        c4_after_at,
-        attack_at,
-        attack_after_at,
+        save_at_at,
     ];
     let head = match starts.iter().flatten().copied().min() {
-        Some(index) => &value[..index],
+        Some(index) => value[..index].trim_end_matches('-'),
         None => value,
     };
     // A segment runs to the next segment that starts after it.
@@ -2453,6 +2436,13 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
             .get(start..end_of(index))
             .context("trigger trace -legs cells are missing")?;
         orders.legs = Some(parse_trace_legs(cells)?);
+    }
+    if let Some(index) = march_at {
+        let start = index + "-march-".len();
+        let cells = value
+            .get(start..end_of(index))
+            .context("trigger trace -march cells are missing")?;
+        orders.march = Some(parse_trace_legs(cells)?);
     }
     if let Some(index) = train_at {
         let start = index + "-train-".len();
@@ -2543,6 +2533,15 @@ fn split_trace_segments(value: &str) -> Result<(&str, TraceOrders)> {
             .get(start..end_of(index))
             .context("trigger trace -attack-at tick is missing")?;
         orders.attack_after = Some(tick.parse().context("trigger trace -attack-at tick")?);
+    }
+    if let Some(index) = save_at_at {
+        let start = index + "-save-at-".len();
+        let tick = value
+            .get(start..end_of(index))
+            .context("trigger trace -save-at tick is missing")?;
+        let tick: u64 = tick.parse().context("trigger trace -save-at tick")?;
+        ensure!(tick > 0, "trigger trace -save-at tick must be positive");
+        orders.save_at = Some(tick);
     }
     Ok((head, orders))
 }

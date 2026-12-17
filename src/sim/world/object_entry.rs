@@ -1279,6 +1279,18 @@ pub(crate) fn foot_entry_receiver<'a>(
     Ok(FootEntryReceiver { live, mover })
 }
 
+// DIAGNOSTIC (temporary): why the last cell entry answered 7 (impassable).
+// 1 = the Foot4D9C60 height gate, 2 = some other refusal (object list,
+// overlay, playfield edge), 3 = the land type's speed row is zero.
+thread_local! {
+    static ENTRY_REFUSAL: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+}
+
+/// DIAGNOSTIC (temporary): the refusal reason of the last cell entry.
+pub(crate) fn last_entry_refusal() -> u8 {
+    ENTRY_REFUSAL.with(|reason| reason.get())
+}
+
 /// Infantry 0x0051BF90 / Unit 0x0073F0A0 for a resolved Foot receiver.
 fn classify_foot_entry<'a>(
     live: &EntryReadContext<'a>,
@@ -1286,6 +1298,7 @@ fn classify_foot_entry<'a>(
     cell: Cell,
     args: crate::sim::movement::infantry_entry::InfantryEntryArgs,
 ) -> Result<u8, String> {
+    ENTRY_REFUSAL.with(|reason| reason.set(2));
     if let Some(code) = plain_entry(live, mover, cell, args) {
         debug_assert!(
             !crate::sim::touch_log::live_read_check_enabled()
@@ -1361,6 +1374,9 @@ fn plain_entry(
         return Some(0);
     }
     let nonzero = to.row_nonzero(mover.speed_row?)?;
+    if !nonzero {
+        ENTRY_REFUSAL.with(|reason| reason.set(3));
+    }
     Some(if nonzero { 0 } else { 7 })
 }
 
@@ -1501,6 +1517,8 @@ fn full_foot_entry<'a>(
             &mut height,
             &mut list_bridge,
         ) {
+            // DIAGNOSTIC (temporary): the height gate refused this cell.
+            ENTRY_REFUSAL.with(|reason| reason.set(1));
             return Ok(7);
         }
         //51C0FB..136 /73F303..348: raw occupation selection is independent

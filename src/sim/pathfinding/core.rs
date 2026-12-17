@@ -912,6 +912,110 @@ fn reconstruct_path_dual(
 /// Accepts blocked start cells: a unit standing in an impassable cell (e.g.
 /// inside a building footprint) can still pathfind out via any walkable
 /// neighbor. Refusal and unavailable live inputs remain distinct errors.
+// DIAGNOSTIC (temporary): attribute why the ALL01UMD Tanya amphibious cell A*
+// exhausts despite a height-valid route. Removed once the failing arm is fixed.
+#[derive(Default)]
+struct DiagAstarExhaust {
+    unallocated: u32,
+    gate_refused: u32,
+    closed_skip: u32,
+    class_ge7: u32,
+    offered: u32,
+    class_hist: [u32; 8],
+    goal_was_neighbor: bool,
+    nearest: (u32, u16, u16),
+    examples: Vec<(u16, u16, u16, u16, i16, u8, i8, u8, u8, u8)>,
+    /// The goal's cell, kept so the near-goal refusals can be measured.
+    goal: (u16, u16),
+    /// The level-0 zone ids of the start and the goal.
+    zones: (u32, u32),
+    /// Every refused neighbour near the goal:
+    /// `(x, y, kind, reason, level0 zone, land type, reduced zone)`.
+    /// `kind` 1 = the hierarchy gate, 2 = the entry class.
+    near: Vec<(u16, u16, u8, u8, u32, u8, u8)>,
+}
+
+/// DIAGNOSTIC (temporary): the goal's Chebyshev distance from a cell.
+fn diag_distance(goal: (u16, u16), cell: (u16, u16)) -> u32 {
+    u32::from(cell.0.abs_diff(goal.0).max(cell.1.abs_diff(goal.1)))
+}
+
+impl DiagAstarExhaust {
+    fn note_class7(
+        &mut self,
+        from: (u16, u16),
+        to: (u16, u16),
+        path_height: i16,
+        class: u8,
+        neighbor_level: i16,
+        terrain: Option<&ResolvedTerrainGrid>,
+        reason: u8,
+        level0_zone: u32,
+    ) {
+        self.class_ge7 += 1;
+        if (class as usize) < 8 {
+            self.class_hist[class as usize] += 1;
+        }
+        let (land, zone, slope) = terrain
+            .and_then(|t| {
+                let idx = t.native_fixed_cell_index(to.0 as i16, to.1 as i16)?;
+                let c = &t.cells()[idx];
+                Some((c.land_type, c.zone_type, c.slope_type))
+            })
+            .unwrap_or((255, 255, 255));
+        if self.examples.len() < 8 {
+            self.examples.push((
+                from.0,
+                from.1,
+                to.0,
+                to.1,
+                path_height,
+                class,
+                neighbor_level as i8,
+                land,
+                zone,
+                slope,
+            ));
+        }
+        if diag_distance(self.goal, to) <= 6 && self.near.len() < 48 {
+            self.near.push((to.0, to.1, 2, reason, level0_zone, land, zone));
+        }
+    }
+
+    fn note_gate(&mut self, to: (u16, u16), level0_zone: u32) {
+        if diag_distance(self.goal, to) <= 6 && self.near.len() < 48 {
+            self.near.push((to.0, to.1, 1, 0, level0_zone, 255, 255));
+        }
+    }
+
+    fn note_offered(&mut self, cell: (u16, u16), goal: (u16, u16)) {
+        self.offered += 1;
+        let dist = diag_distance(goal, cell);
+        if dist < self.nearest.0 {
+            self.nearest = (dist, cell.0, cell.1);
+        }
+    }
+
+    fn emit(&self, start: (u16, u16), goal: (u16, u16), expanded: u32) {
+        log::error!(
+            "DIAG A* exhaust start={start:?} goal={goal:?} expanded={expanded} offered={} \
+             unallocated={} gate_refused={} closed_skip={} class_ge7={} class_hist={:?} \
+             goal_was_neighbor={} nearest={:?} zones={:?} examples={:?} near={:?}",
+            self.offered,
+            self.unallocated,
+            self.gate_refused,
+            self.closed_skip,
+            self.class_ge7,
+            self.class_hist,
+            self.goal_was_neighbor,
+            self.nearest,
+            self.zones,
+            self.examples,
+            self.near,
+        );
+    }
+}
+
 pub fn astar_search(
     grid: &PathGrid,
     requested_start: (u16, u16),
@@ -1034,6 +1138,17 @@ fn astar_search_along_route(
         } = *ws;
 
         let start_idx = start.1 as usize * w + start.0 as usize;
+        // DIAGNOSTIC (temporary): only Tanya's ALL01UMD C4 goal (47,70).
+        let diag_on = goal == (47u16, 70u16);
+        let mut diag = DiagAstarExhaust::default();
+        diag.nearest.0 = u32::MAX;
+        diag.goal = goal;
+        if let Some(gate) = options.hierarchy_gate {
+            diag.zones = (
+                gate.level0_zones.zone_at(start.0, start.1),
+                gate.level0_zones.zone_at(goal.0, goal.1),
+            );
+        }
         // The start stamp compares just the two levels (0x00429C3B). A fixed
         // deck can sit at the ground's level, so there the layer decides.
         let start_on_bridge = if start_deck.is_some() {
@@ -1128,6 +1243,9 @@ fn astar_search_along_route(
                     goal.0,
                     goal.1,
                 );
+                if diag_on {
+                    diag.emit(start, goal, expanded);
+                }
                 return Err(PathSearchFailure::CellSearchExhausted);
             }
 
@@ -1197,6 +1315,9 @@ fn astar_search_along_route(
                     &*ground
                 };
                 let is_goal = (nx, ny) == goal;
+                if diag_on && is_goal {
+                    diag.goal_was_neighbor = true;
+                }
                 // A tube can lead to a cell just closed by a compass edge or
                 // back to the entrance, as an automatic low-bridge shell does.
                 let closed = if is_goal || dir_index == 8 {
@@ -1209,6 +1330,9 @@ fn astar_search_along_route(
                     "an interior cell's neighbour ({nx},{ny}) is allocated"
                 );
                 if !interior && !search_cell_allocated(options.resolved_terrain, (nx, ny)) {
+                    if diag_on {
+                        diag.unallocated += 1;
+                    }
                     continue;
                 }
                 let neighbor_cell = grid.cell(nx, ny).unwrap_or(&DEFAULT_BLOCKED_CELL);
@@ -1233,6 +1357,10 @@ fn astar_search_along_route(
                     && !neighbor_use_bridge
                     && !gate.allows(nx, ny)
                 {
+                    if diag_on {
+                        diag.gate_refused += 1;
+                        diag.note_gate((nx, ny), gate.level0_zones.zone_at(nx, ny));
+                    }
                     continue;
                 }
 
@@ -1257,6 +1385,9 @@ fn astar_search_along_route(
                 if closed.is_some_and(|descriptor| {
                     !closed_candidate_retried(descriptor.g, current.g_cost)
                 }) {
+                    if diag_on {
+                        diag.closed_skip += 1;
+                    }
                     continue;
                 }
 
@@ -1275,6 +1406,20 @@ fn astar_search_along_route(
                     })
                     .map_err(PathSearchFailure::CellEntryUnavailable)?;
                 if cost_class >= 7 {
+                    if diag_on {
+                        diag.note_class7(
+                            (cx, cy),
+                            (nx, ny),
+                            current.height,
+                            cost_class,
+                            neighbor_cell.signed_level(),
+                            options.resolved_terrain,
+                            crate::sim::world::last_entry_refusal(),
+                            options
+                                .hierarchy_gate
+                                .map_or(0, |gate| gate.level0_zones.zone_at(nx, ny)),
+                        );
+                    }
                     // Impassable-destination abort. When the goal cell is
                     // refused and the search has reached a cell adjacent to
                     // it, gamemd leaves the main loop immediately and drops
@@ -1289,6 +1434,9 @@ fn astar_search_along_route(
                         && blocked_goal_height_matches(current.height, goal_height)
                     {
                         if c_idx == start_idx && on_bridge == start_on_bridge {
+                            if diag_on {
+                                diag.emit(start, goal, expanded);
+                            }
                             return Err(PathSearchFailure::CellSearchExhausted);
                         }
                         break 'search current;
@@ -1296,6 +1444,9 @@ fn astar_search_along_route(
                     continue;
                 }
                 if closed.is_some() {
+                    if diag_on {
+                        diag.closed_skip += 1;
+                    }
                     continue;
                 }
 
@@ -1383,6 +1534,9 @@ fn astar_search_along_route(
                         on_bridge: neighbor_use_bridge,
                     },
                 );
+                if diag_on {
+                    diag.note_offered((nx, ny), goal);
+                }
                 if let (Some(gate), Some(progress)) =
                     (options.hierarchy_gate, progress.as_deref_mut())
                 {
@@ -1396,12 +1550,23 @@ fn astar_search_along_route(
             {
                 return Err(PathSearchFailure::Stopped);
             }
-            current = next_node(held, open).ok_or(PathSearchFailure::CellSearchExhausted)?;
+            current = match next_node(held, open) {
+                Some(node) => node,
+                None => {
+                    if diag_on {
+                        diag.emit(start, goal, expanded);
+                    }
+                    return Err(PathSearchFailure::CellSearchExhausted);
+                }
+            };
         };
 
         // 0x0042A3F8 refuses a path with just the root descriptor. Distinct
         // input coordinates may point to the same map slot.
         if expanded == REFUSED_EXPANSION_COUNT || expanded == 0 {
+            if diag_on {
+                diag.emit(start, goal, expanded);
+            }
             return Err(PathSearchFailure::CellSearchExhausted);
         }
         // Use the tail node's push-time layer flag (same value came_from was

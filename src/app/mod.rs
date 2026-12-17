@@ -305,6 +305,7 @@ impl App {
     pub fn new_shell_capture(
         request: crate::app::diagnostics::shell_capture::ShellCaptureRequest,
     ) -> Self {
+        let audio_enabled = request.audio_enabled();
         Self {
             state: None,
             pending_initialization: None,
@@ -313,7 +314,10 @@ impl App {
             ),
             hidden_run: hidden_run::DesktopRun::NONE,
             capture_render_not_before: None,
-            startup_options: crate::app::frontend::startup_options::RetailStartupOptions::default(),
+            startup_options: crate::app::frontend::startup_options::RetailStartupOptions {
+                audio_enabled,
+                ..Default::default()
+            },
             spawn_request: None,
             spawn_result_path: None,
             spawn_rules_mismatch: None,

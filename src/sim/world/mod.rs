@@ -54,6 +54,8 @@ mod ice;
 mod idle_sleep;
 pub(crate) use idle_sleep::infantry_sleep;
 pub(crate) use object_turn::ground_building_in_cell;
+// DIAGNOSTIC (temporary): the cell A* reads the last entry refusal reason.
+pub(crate) use object_entry::last_entry_refusal;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod idle_sleep_tests;
 mod network_commands;

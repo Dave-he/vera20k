@@ -17,7 +17,7 @@ use crate::map::cell_index::NativeCellIdentity;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::NativeCellQuery;
 use crate::map::resolved_terrain::SharedCellDummy;
-use crate::rules::locomotor_type::{LocomotorKind, MovementZone};
+use crate::rules::locomotor_type::{LocomotorKind, MovementZone, SpeedType};
 use crate::rules::mission_data::MissionType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
@@ -664,6 +664,12 @@ impl Simulation {
             rules,
         )?
         else {
+            // DIAGNOSTIC (temporary): the zone precheck refused the goal.
+            log::error!(
+                "DIAG Find_Path precheck refused id={id} dest=({},{})",
+                (request.destination.x / 256) as i16,
+                (request.destination.y / 256) as i16,
+            );
             self.substrate.clear_path_head(id);
             return Ok(FindPathResult::Failed);
         };
@@ -692,12 +698,65 @@ impl Simulation {
         );
         self.apply_call_follow_ups(rules, frame_effects);
         let goal = goal?;
+        // DIAGNOSTIC (temporary): a Find_Path toward a cell that holds a
+        // building — the C4 carrier's approach — with the goal answer, the
+        // searched goal, the mover's own facts and both zone rows.
+        {
+            let destination_cell = (
+                (request.destination.x / 256) as u16,
+                (request.destination.y / 256) as u16,
+            );
+            let holds_building = self
+                .substrate
+                .occupancy
+                .first_building_on_layer(
+                    destination_cell.0,
+                    destination_cell.1,
+                    super::locomotor::MovementLayer::Ground,
+                )
+                .is_some();
+            if holds_building {
+                let mover = self.substrate.entities.get(id);
+                let (mission, nav, source) = mover.map_or((None, None, None), |entity| {
+                    (
+                        entity.mission.effective().known(),
+                        entity.navigation.nav_com(),
+                        Some((entity.position.rx() as u16, entity.position.ry() as u16)),
+                    )
+                });
+                let (speed, zone) = mover
+                    .and_then(|entity| {
+                        let object = self.interner.object_type(entity.type_ref(), rules)?;
+                        Some((object.speed_type, object.movement_zone))
+                    })
+                    .unwrap_or((SpeedType::Invalid, MovementZone::Invalid));
+                let terrain = self.map.resolved_terrain.as_ref();
+                let zones = self.map.zone_grid.as_ref();
+                let zone_ids = |movement: MovementZone, cell: Option<(u16, u16)>| {
+                    let (Some(terrain), Some(zones), Some(cell)) = (terrain, zones, cell) else {
+                        return None;
+                    };
+                    zones.get_zone_id_native_in_query(terrain, cell, movement, false, None)
+                };
+                log::error!(
+                    "DIAG Find_Path id={id} dest={destination_cell:?} answer={answer} goal=({},{}) mission={mission:?} nav={nav:?} speed={speed:?} zone={zone:?} src={source:?} src_zone={:?} dst_zone={:?} dst_search_zone={:?}",
+                    (goal.x / 256) as i16,
+                    (goal.y / 256) as i16,
+                    zone_ids(zone, source),
+                    zone_ids(zone, Some(destination_cell)),
+                    zone_ids(
+                        find_path_search_zone(zone).unwrap_or(MovementZone::Invalid),
+                        Some(destination_cell),
+                    ),
+                );
+            }
+        }
         match self.search_foot_path(request, goal, rules, registry, frame_effects)? {
             Ok(()) => Ok(FindPathResult::Route),
             Err(refusal) => {
                 if let CoreRefusal::VeraOnly(reason) = refusal {
                     //Residual: a VERA-only search refusal (the compatibility
-                    //zone graph, a hierarchy cell without native topology)
+                    // zone graph, a hierarchy cell without native topology)
                     //has no native counterpart; it takes the native NULL-core
                     //continuation below instead of aborting the frame.
                     //Trigger: a goal or corridor those adapters refuse.
@@ -705,6 +764,8 @@ impl Simulation {
                     //AStar42C900 might have routed.
                     log::debug!("Find_Path core: VERA-only refusal {reason} for {id}");
                 }
+                // DIAGNOSTIC (temporary): the core refused the route.
+                log::error!("DIAG Find_Path core refused id={id} refusal={refusal:?}");
                 //4D4016..4D4041 arms PathDelay (Rules+1760 scaled, ftol), then
                 //4D4044 calls the class receiver +500 BEFORE the continuation
                 //and before the outer caller reads the retained destination.
@@ -1050,6 +1111,10 @@ impl Simulation {
                 }
             }
         };
+        // DIAGNOSTIC (temporary): the exact core search refusal.
+        if let Err(failure) = &searched {
+            log::error!("DIAG Find_Path search id={id} failure={failure:?}");
+        }
         // A Wasm module's `PathFound` (`ext_modules::paths`) at the adoption,
         // whichever search answered: it may replace the route or refuse one.
         let searched = if request.retain_head {

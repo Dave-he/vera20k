@@ -238,6 +238,21 @@ pub(crate) fn capture_building_order(
     }
 }
 
+/// The player's own right-click on the ground: a move, not an attack-move.
+///
+/// Native admits a move into ground the player has not spotted
+/// (`MoveToShroud=`), where the attack rung over a shrouded Cell answers
+/// NoMove and refuses the order. The march a plan sends across unexplored
+/// ground is this order.
+pub(crate) fn plain_move_click_command(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    entity_id: u64,
+    destination: TargetKind,
+) -> Command {
+    click_command::move_click_command(sim, rules, OrderMode::Move, entity_id, destination)
+}
+
 /// The order one receiver commits for an attack-move click's destination.
 ///
 /// The plan's march is the player's own attack-move click, so the producer

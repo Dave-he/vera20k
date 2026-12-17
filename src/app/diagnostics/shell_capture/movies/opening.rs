@@ -120,6 +120,10 @@ pub struct TraceOrders {
     pub capture: Option<(TraceCaptureCells, u8)>,
     /// The cells the force attacks toward in turn, each with its own tick.
     pub legs: Option<(TraceLegs, u8)>,
+    /// The cells the force moves toward in turn, each with its own tick.
+    /// A move, not an attack-move: the player's own right-click on the
+    /// ground, which native admits into ground the player has not spotted.
+    pub march: Option<(TraceLegs, u8)>,
     /// The unit types the player trains and how many of each.
     pub train: TraceTrain,
     /// The tick interval the training batch repeats on. Without it the
@@ -141,6 +145,9 @@ pub struct TraceOrders {
     pub film_every: Option<u64>,
     /// The tick the capture orders may first be issued on.
     pub capture_after: Option<u64>,
+    /// The tick the mission is saved and immediately reloaded, so one traced
+    /// run proves a mid-mission save and load kept the plan.
+    pub save_at: Option<u64>,
     /// Whether the plan's own clicks may name a target the player has not
     /// spotted. The shroud gate of the pick is lifted; the orders stay the
     /// ordinary player orders.
@@ -457,6 +464,14 @@ pub(super) struct OpeningCapture {
     push_orders: Vec<(u64, usize)>,
     /// The cell the last push order named, so a new leg is sent at once.
     push_destination: Option<(u16, u16)>,
+    /// Trigger-trace march orders issued: tick and unit count of each.
+    march_orders: Vec<(u64, usize)>,
+    /// The cell the last march order named, so a new march leg is sent at once.
+    march_destination: Option<(u16, u16)>,
+    /// The march order waiting for the sim to apply it, with its receivers.
+    march_pending: Option<(u64, (u16, u16), Vec<u64>)>,
+    /// What the march order did to the units, read a frame later.
+    march_probe: Option<Value>,
     /// Accepted captures and their observed results, in issue order.
     capture_orders: Vec<CaptureOrder>,
     capture_in_flight: Option<CaptureInFlight>,
@@ -508,6 +523,13 @@ pub(super) struct OpeningCapture {
     /// not commit. The counters are the last committed ones; `admitting_tick`
     /// is the frame that admitted the result.
     outcome_frame: Option<Value>,
+    /// The tick the plan saves and reloads on, if it asks for one.
+    save_at: Option<u64>,
+    /// What the mid-mission save and reload saw, once it ran.
+    save_round_trip: Option<Value>,
+    /// What the last attack attempt did with the armed group, so a plan that
+    /// names a cell whose order never leaves says why.
+    attack_attempt: Option<Value>,
 }
 
 impl OpeningCapture {
@@ -519,6 +541,7 @@ impl OpeningCapture {
         let mut capture_after = None;
         let mut film_every = None;
         let mut reveal = false;
+        let mut save_at = None;
         if let OpeningTarget::TriggerTrace { orders, .. } = &target {
             train = orders
                 .train
@@ -529,6 +552,7 @@ impl OpeningCapture {
             capture_after = orders.capture_after;
             film_every = orders.film_every;
             reveal = orders.reveal;
+            save_at = orders.save_at;
         }
         Self {
             target,
@@ -556,6 +580,10 @@ impl OpeningCapture {
             group_orders: None,
             push_orders: Vec::new(),
             push_destination: None,
+            march_orders: Vec::new(),
+            march_destination: None,
+            march_pending: None,
+            march_probe: None,
             capture_orders: Vec::new(),
             capture_in_flight: None,
             capture_after,
@@ -577,6 +605,9 @@ impl OpeningCapture {
             trigger_springs: Vec::new(),
             trigger_events: Vec::new(),
             outcome_frame: None,
+            save_at,
+            save_round_trip: None,
+            attack_attempt: None,
         }
     }
 
@@ -836,13 +867,29 @@ impl OpeningCapture {
         }
         // The first simulation tick can publish the briefing's input lock.
         // Let it commit before the trace sends any player orders.
-        let (push, capture) = match &self.target {
-            OpeningTarget::TriggerTrace { orders, .. } => (orders.push, orders.capture),
-            _ => (None, None),
+        let (push, capture, march) = match &self.target {
+            OpeningTarget::TriggerTrace { orders, .. } => {
+                (orders.push, orders.capture, orders.march)
+            }
+            _ => (None, None, None),
         };
+        // The plan's own mid-mission save and load: the ordinary production
+        // save, then the ordinary Esc-menu load, before this tick's orders.
+        if matches!(self.target, OpeningTarget::TriggerTrace { .. })
+            && !locked
+            && self.save_round_trip.is_none()
+            && let Some(at) = self.save_at
+            && state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .is_some_and(|runtime| runtime.simulation.session().tick() >= at)
+        {
+            self.save_and_reload(state, at)?;
+        }
         if let OpeningTarget::TriggerTrace { orders, .. } = self.target
             && !locked
-            && (push.is_some() || capture.is_some())
+            && (push.is_some() || capture.is_some() || march.is_some())
             && state
                 .match_state
                 .sim_runtime
@@ -869,6 +916,12 @@ impl OpeningCapture {
                 rules_source,
                 &state.shell_rules,
             )?;
+            self.issue_trace_march_orders(
+                &mut state.match_state,
+                rules_source,
+                &state.shell_rules,
+            )?;
+            self.note_march_progress(&state.match_state);
             if let Some((cells, len)) = orders.attack {
                 let tick = state
                     .match_state
@@ -1785,6 +1838,81 @@ impl OpeningCapture {
         Ok(())
     }
 
+    /// The plan's mid-mission save and load: the ordinary production save and
+    /// the ordinary Esc-menu load, on the same tick, so the plan carries on
+    /// with the same world and its own orders.
+    fn save_and_reload(&mut self, state: &mut AppState, at: u64) -> Result<()> {
+        state
+            .persistence
+            .isolate_capture_saves(&self.save_directory)
+            .context("create isolated campaign capture save directory")?;
+        let tick_before = state
+            .match_state
+            .sim_runtime
+            .runtime()
+            .context("campaign runtime")?
+            .simulation
+            .session()
+            .tick();
+        let map_before = state.match_state.map_basic.name.clone();
+        let path = crate::app::persistence::commands::save_game(
+            &state.platform,
+            &state.renderer,
+            &state.frontend.screen,
+            &mut state.match_state,
+            &state.persistence,
+            &state.settings,
+            &state.audio,
+            &state.diag,
+            &state.process_assets,
+            "Campaign trigger trace",
+            None,
+        )
+        .context("save through the ordinary production command")?;
+        crate::app::persistence::commands::try_load_save_file(state, &path)
+            .context("load through the ordinary prepared-load/commit owners")?;
+        let tick_after = state
+            .match_state
+            .sim_runtime
+            .runtime()
+            .context("campaign runtime after load")?
+            .simulation
+            .session()
+            .tick();
+        ensure!(
+            tick_after == tick_before,
+            "the ordinary load changed the traced tick ({tick_before} -> {tick_after})"
+        );
+        ensure!(
+            state.match_state.map_basic.name == map_before,
+            "the ordinary load changed the traced mission"
+        );
+        // The load installs a runtime whose trace recorder is cold, so every
+        // tick past the save would be invisible. Start a fresh trace on the
+        // installed runtime; its Init records the loaded state at this frame,
+        // the only base a resumed replay can have.
+        #[cfg(feature = "dev-overlays")]
+        state
+            .match_state
+            .sim_runtime
+            .write_sim(SimWrite::Debug)
+            .context("reloaded campaign trace has no installed runtime")?
+            .simulation
+            .record_trigger_springs(true);
+        #[cfg(not(feature = "dev-overlays"))]
+        bail!("trigger traces need dev-overlays");
+        // A load installs another frame; the next step starts exactly there.
+        self.loaded_frame = Some(installed_frame(&state.match_state.sim_runtime)?);
+        self.save_round_trip = Some(json!({
+            "tick": at,
+            "saved_tick": tick_before,
+            "loaded_tick": tick_after,
+            "path": path,
+            "restored": state.match_state.startup.restored(),
+        }));
+        Ok(())
+    }
+
     /// Trigger trace `-push-<X>-<Y>`: like a player sending the whole armed
     /// force, every armed unit attack-moves toward one Cell, again each game
     /// minute so new and idle units follow. Player input only.
@@ -1882,6 +2010,137 @@ impl OpeningCapture {
             log::info!("push attack-move refused for {refused} receivers at tick {tick}");
         }
         Ok(())
+    }
+
+    /// Trigger trace `-march-<tick>-<X>-<Y>`: the player's own right-click
+    /// on the ground, which native admits into ground the player has not
+    /// spotted, where the attack-move the legs send is refused.
+    fn issue_trace_march_orders(
+        &mut self,
+        match_state: &mut MatchState,
+        rules_source: crate::app::shell_rules::RulesSource,
+        shell_rules: &crate::app::shell_rules::ShellRules,
+    ) -> Result<()> {
+        use crate::sim::combat::TargetKind;
+        const PERIOD_TICKS: u64 = 900;
+        let OpeningTarget::TriggerTrace { orders, .. } = &self.target else {
+            return Ok(());
+        };
+        let Some((legs, count)) = &orders.march else {
+            return Ok(());
+        };
+        // Engineers carry their own capture orders; the march keeps them.
+        let reserve_engineers = orders.capture.is_some();
+        let (tick, owner, ids) = armed_player_units(
+            match_state,
+            crate::app::shell_rules::active_rules(
+                rules_source,
+                shell_rules,
+                &match_state.sim_runtime,
+            ),
+            reserve_engineers,
+        )?;
+        let Some(cell) = legs
+            .iter()
+            .take(*count as usize)
+            .filter(|(at, _)| *at <= tick)
+            .last()
+            .map(|(_, cell)| *cell)
+        else {
+            return Ok(());
+        };
+        let changed = self.march_destination != Some(cell);
+        if ids.is_empty()
+            || (!changed
+                && self
+                    .march_orders
+                    .last()
+                    .is_some_and(|&(last, _)| tick < last + PERIOD_TICKS))
+        {
+            return Ok(());
+        }
+        let orders = {
+            let runtime = match_state
+                .sim_runtime
+                .runtime()
+                .context("campaign runtime")?;
+            let sim = &runtime.simulation;
+            let rules = &runtime.resources.rules;
+            sim.click_order_receivers(&ids, rules.ares())
+                .into_iter()
+                .map(|entity_id| {
+                    crate::app::input::context_order::plain_move_click_command(
+                        sim,
+                        rules,
+                        entity_id,
+                        TargetKind::Cell(cell.0, cell.1),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut refused = 0usize;
+        for command in orders {
+            if crate::app::input::commands::try_schedule_command(match_state, &owner, command)
+                .is_none()
+            {
+                refused += 1;
+            }
+        }
+        self.march_destination = Some(cell);
+        self.march_orders.push((tick, ids.len()));
+        // The sim applies the order on the next frame, so the probe waits a
+        // frame and reads what the units do with it: their own mission and
+        // the cell they stand on.
+        self.march_pending = Some((tick, cell, ids.clone()));
+        if refused > 0 {
+            log::info!("march move refused for {refused} receivers at tick {tick}");
+        }
+        Ok(())
+    }
+
+    /// What the march order did to the units: the frame after the order, the
+    /// units' own mission and where they stand.
+    fn note_march_progress(&mut self, match_state: &MatchState) {
+        let Some((tick, cell, ids)) = self.march_pending.take() else {
+            return;
+        };
+        let Some(runtime) = match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let sim = &runtime.simulation;
+        // The sim applies the order on the next tick, so the probe waits for
+        // the tick after the order's own.
+        if sim.session().tick() <= tick {
+            self.march_pending = Some((tick, cell, ids));
+            return;
+        }
+        let viewer = sim.session().current_house();
+        let units = ids
+            .iter()
+            .filter_map(|id| {
+                let entity = sim.entities().get(*id)?;
+                Some(json!({
+                    "id": entity.stable_id(),
+                    "type": sim.interner().resolve(entity.type_ref()),
+                    "cell": [entity.position.rx(), entity.position.ry()],
+                    "mission": entity.mission.effective().known().map(|mission| format!("{mission:?}")),
+                }))
+            })
+            .collect::<Vec<_>>();
+        self.march_probe = Some(json!({
+            "tick": tick,
+            "destination": cell,
+            "revealed": viewer.is_some_and(|viewer| {
+                sim.fog().is_cell_revealed(viewer, cell.0, cell.1)
+            }),
+            "shrouded": viewer.map(|viewer| {
+                match sim.clicked_cell_is_shrouded(viewer, cell) {
+                    Ok(shrouded) => Value::Bool(shrouded),
+                    Err(cause) => Value::String(cause),
+                }
+            }),
+            "units": units,
+        }));
     }
 
     /// Trigger trace `-film-<TICKS>`: the retail screenshot key, pressed on
@@ -2341,6 +2600,11 @@ impl OpeningCapture {
                 .context("campaign runtime")?;
             let sim = &runtime.simulation;
             let viewer = sim.session().current_house();
+            let type_name = |id: Option<u64>| -> Value {
+                id.and_then(|id| sim.entities().get(id))
+                    .map(|entity| json!(sim.interner().resolve(entity.type_ref())))
+                    .unwrap_or(Value::Null)
+            };
             let mut targets = Vec::new();
             let mut probe = Vec::new();
             for &cell in cells {
@@ -2380,7 +2644,9 @@ impl OpeningCapture {
                 probe.push(json!({
                     "cell": cell,
                     "building": building,
+                    "building_type": type_name(building),
                     "picked": picked,
+                    "picked_type": type_name(picked),
                     "reason": reason,
                 }));
                 let Some(target) = target else {
@@ -2435,43 +2701,56 @@ impl OpeningCapture {
             .filter(|order| self.c4_carrier_is_planting(&state.match_state, order))
             .map(|order| order.planter);
         let mut attackers = vec![Vec::new(); targets.len()];
+        let armed = ids.len();
+        let mut already = 0usize;
+        let mut no_order = 0usize;
+        let mut refused = 0usize;
         for (index, id) in ids
             .into_iter()
             .filter(|id| Some(*id) != planter)
             .enumerate()
         {
-            let found = {
+            let held = {
                 let runtime = state
                     .match_state
                     .sim_runtime
                     .runtime()
                     .context("campaign runtime")?;
                 let sim = &runtime.simulation;
-                if targets
+                targets
                     .iter()
                     .any(|&(target, _, _)| holds_building_attack(sim, id, target))
-                {
-                    None
-                } else {
-                    targets
-                        .iter()
-                        .enumerate()
-                        .cycle()
-                        .skip(index % targets.len())
-                        .take(targets.len())
-                        .find_map(|(slot, &(target, _, _))| {
-                            let command = crate::app::input::commands::normal_object_order(
-                                &state.match_state,
-                                Some(&runtime.resources.rules),
-                                id,
-                                target,
-                            )?;
-                            matches!(command, Command::Attack { .. })
-                                .then_some((slot, command))
-                        })
-                }
+            };
+            let found = if held {
+                None
+            } else {
+                let runtime = state
+                    .match_state
+                    .sim_runtime
+                    .runtime()
+                    .context("campaign runtime")?;
+                targets
+                    .iter()
+                    .enumerate()
+                    .cycle()
+                    .skip(index % targets.len())
+                    .take(targets.len())
+                    .find_map(|(slot, &(target, _, _))| {
+                        let command = crate::app::input::commands::normal_object_order(
+                            &state.match_state,
+                            Some(&runtime.resources.rules),
+                            id,
+                            target,
+                        )?;
+                        matches!(command, Command::Attack { .. }).then_some((slot, command))
+                    })
             };
             let Some((slot, command)) = found else {
+                if held {
+                    already += 1;
+                } else {
+                    no_order += 1;
+                }
                 continue;
             };
             if crate::app::input::commands::try_schedule_command(
@@ -2482,8 +2761,18 @@ impl OpeningCapture {
             .is_some()
             {
                 attackers[slot].push(id);
+            } else {
+                refused += 1;
             }
         }
+        self.attack_attempt = Some(json!({
+            "tick": tick,
+            "armed": armed,
+            "already_attacking": already,
+            "no_attack_order": no_order,
+            "schedule_refused": refused,
+            "scheduled": attackers.iter().map(Vec::len).sum::<usize>(),
+        }));
         if attackers.iter().all(|attackers| attackers.is_empty()) {
             return Ok(());
         }
@@ -2941,6 +3230,9 @@ impl OpeningCapture {
                 "one exact production sim/app frame per presented game frame; audio/message service uses its ordinary wall clock"
             },
         });
+        // Assigned after the object literal: one more entry field would push
+        // the `json!` recursion past the crate's limit.
+        receipt["save_reload"] = self.save_round_trip.clone().unwrap_or(Value::Null);
         if !self.capture_orders.is_empty() {
             let sim = &match_state
                 .sim_runtime
@@ -3090,6 +3382,59 @@ impl OpeningCapture {
             if !self.attack_probe.is_empty() {
                 receipt["attack_probe"] = json!(self.attack_probe);
             }
+            if let Some(attempt) = &self.attack_attempt {
+                receipt["attack_attempt"] = attempt.clone();
+            }
+        }
+        if !self.march_orders.is_empty() {
+            receipt["march_orders"] = json!(self.march_orders);
+        }
+        if matches!(self.target, OpeningTarget::TriggerTrace { .. }) {
+            let trace_sim = &match_state
+                .sim_runtime
+                .runtime()
+                .context("campaign runtime")?
+                .simulation;
+            receipt["terrain"] = json!(terrain_ascii(trace_sim));
+            // DIAGNOSTIC (temporary): signed cell levels and slope bytes for
+            // the infantry height-step analysis of the amphibious C4 walk.
+            if let Some(grid) = trace_sim.resolved_terrain() {
+                let mut levels = Vec::with_capacity(grid.height() as usize);
+                let mut slopes = Vec::with_capacity(grid.height() as usize);
+                let mut zones = Vec::with_capacity(grid.height() as usize);
+                for y in 0..grid.height() {
+                    let (mut level_row, mut slope_row, mut zone_row) = (
+                        Vec::with_capacity(grid.width() as usize),
+                        Vec::with_capacity(grid.width() as usize),
+                        Vec::with_capacity(grid.width() as usize),
+                    );
+                    for x in 0..grid.width() {
+                        match grid.cell(x, y) {
+                            Some(cell) => {
+                                level_row.push(cell.level as i8);
+                                slope_row.push(cell.slope_type);
+                                // DIAGNOSTIC (temporary): reduced RecalcZoneType
+                                // (0..7) for the exact movement-matrix lookup.
+                                zone_row.push(cell.zone_type);
+                            }
+                            None => {
+                                level_row.push(-1);
+                                slope_row.push(0);
+                                zone_row.push(7);
+                            }
+                        }
+                    }
+                    levels.push(level_row);
+                    slopes.push(slope_row);
+                    zones.push(zone_row);
+                }
+                receipt["terrain_levels"] = json!(levels);
+                receipt["terrain_slopes"] = json!(slopes);
+                receipt["terrain_zones"] = json!(zones);
+            }
+        }
+        if let Some(probe) = &self.march_probe {
+            receipt["march_probe"] = probe.clone();
         }
         if !self.film_ticks.is_empty() {
             receipt["film_ticks"] = json!(self.film_ticks);
@@ -3692,6 +4037,56 @@ fn pending_outcome_for(sim: &Simulation, owner: InternedId) -> Option<&'static s
 /// while the outcome waits.
 fn trace_outcome_for(sim: &Simulation, owner: InternedId) -> Option<&'static str> {
     routed_outcome_for(sim, owner).or_else(|| pending_outcome_for(sim, owner))
+}
+
+/// The map's ground as ASCII rows, with the buildings on it.
+///
+/// A plan's target is a place on this map: the rows say what the ground
+/// between the force and that place is, so a target that no ground reaches
+/// can be told apart from one the force simply has not walked to yet.
+/// `.` clear, `R` road, `~` water, `#` rock, `W` wall, `T` tiberium,
+/// `b` beach, `r` rough, `I` ice, `=` railroad, `u` tunnel, `w` weeds,
+/// `B` a building.
+fn terrain_ascii(sim: &Simulation) -> Vec<String> {
+    let Some(grid) = sim.resolved_terrain() else {
+        return Vec::new();
+    };
+    let width = grid.width();
+    let height = grid.height();
+    let mut rows = vec![vec![' '; width as usize]; height as usize];
+    for y in 0..height {
+        for x in 0..width {
+            if let Some(cell) = grid.cell(x, y) {
+                rows[y as usize][x as usize] = match cell.land_type {
+                    0 => '.',
+                    1 => 'R',
+                    2 => '~',
+                    3 => '#',
+                    4 => 'W',
+                    5 => 'T',
+                    6 => 'b',
+                    7 => 'r',
+                    8 => 'I',
+                    9 => '=',
+                    10 => 'u',
+                    11 => 'w',
+                    _ => '?',
+                };
+            }
+        }
+    }
+    for (_, entity) in sim.entities().iter_sorted() {
+        if entity.category() != crate::map::entities::EntityCategory::Structure {
+            continue;
+        }
+        let (x, y) = (entity.position.rx(), entity.position.ry());
+        if x < width && y < height {
+            rows[y as usize][x as usize] = 'B';
+        }
+    }
+    rows.into_iter()
+        .map(|row| row.into_iter().collect::<String>())
+        .collect()
 }
 
 /// End-of-trace House summary: live, non-limbo objects per category.
